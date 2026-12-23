@@ -283,7 +283,8 @@ Codecs whose elementary stream is not pre-framed get an in-codec
 
 * `FrameSplit::Mpeg2Es` — splits MPEG-2 on the picture start code,
   attaching leading sequence / GOP / extension headers to the first
-  picture.
+  picture. The two field pictures of a frame are put together again, as
+  for H.264.
 * `FrameSplit::Mpeg4PartTwoEs` — splits MPEG-4 Part 2 on VOP start
   codes (`00 00 01 B6`), attaching preceding VOS / VO / VOL / GOV /
   user-data headers to the first VOP.

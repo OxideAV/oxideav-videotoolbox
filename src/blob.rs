@@ -1550,6 +1550,49 @@ fn is_mpeg4_intra(unit: &[u8]) -> bool {
         .any(|w| w[..4] == [0, 0, 1, 0xB6] && w[4] >> 6 == 0)
 }
 
+/// One field of an MPEG-2 frame coded as two pictures
+/// (`picture_structure`, ISO/IEC 13818-2 §6.3.10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FieldPicture {
+    bottom: bool,
+    /// The two fields of a frame share it (§6.3.9).
+    temporal_reference: u16,
+}
+
+impl FieldPicture {
+    /// The field picture `unit` holds; `None` for a frame picture and for
+    /// the other codecs.
+    fn of(framer: FrameSplit, unit: &[u8]) -> Option<Self> {
+        if framer != FrameSplit::Mpeg2Es {
+            return None;
+        }
+        let codes = oxideav_bitstream::mpeg2::find_start_codes(unit);
+        let at = codes.iter().position(|&(code, _)| code == 0x00)?;
+        let header = unit.get(codes[at].1..)?;
+        let temporal_reference = u16::from(*header.first()?) << 2 | u16::from(*header.get(1)?) >> 6;
+        // picture_coding_extension( ): its id (4 bits), the f_codes (16),
+        // intra_dc_precision (2), picture_structure (2).
+        let extension = codes[at + 1..]
+            .iter()
+            .filter(|&&(code, _)| code == 0xB5)
+            .filter_map(|&(_, off)| unit.get(off..off + 3))
+            .find(|ext| ext[0] >> 4 == 8)?;
+        match extension[2] & 3 {
+            structure @ (1 | 2) => Some(FieldPicture {
+                bottom: structure == 2,
+                temporal_reference,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Whether `next`, the following picture, is the other field of this
+    /// one's frame.
+    fn is_completed_by(self, next: FieldPicture) -> bool {
+        self.bottom != next.bottom && self.temporal_reference == next.temporal_reference
+    }
+}
+
 /// The part of an MPEG-4 Part 2 header prefix that describes the stream:
 /// up to the Group of VOP header (`00 00 01 B3`, ISO/IEC 14496-2 §6.2.4),
 /// whose time code differs at every one and is not configuration.
@@ -1680,6 +1723,9 @@ pub struct BlobDecoder {
     /// The last reference picture of an MPEG-2 stream: it is shown after the B-pictures that follow it in decode order,
     /// that is when the next reference picture arrives.
     held: Option<(VideoFrame, Shape)>,
+    /// An MPEG-2 field picture whose frame may not be complete yet, with
+    /// its unit and timestamp.
+    first_field: Option<(FieldPicture, Vec<u8>, Option<i64>)>,
     /// A session was lost: units are passed over until one a new session
     /// can start with.
     resync: bool,
@@ -1770,6 +1816,7 @@ impl BlobDecoder {
             state: DecCallbackState::new(),
             output_queue: VecDeque::new(),
             held: None,
+            first_field: None,
             resync: false,
             pts_counter: 0,
             flushed: false,
@@ -1871,6 +1918,42 @@ impl BlobDecoder {
         // The session retains fmt_desc; we keep our own ref too so we can
         // hand it to subsequent CMSampleBuffer creates.
         self.fmt_desc = fmt_desc;
+        Ok(())
+    }
+
+    /// Decode one picture, on a session built for it when it re-configures
+    /// the stream (a picture header of another size, a new configuration
+    /// record) or when the system took the last one away.
+    fn decode_unit(&mut self, unit: &[u8], pts: Option<i64>) -> Result<()> {
+        if self.resync && !self.is_random_access(unit) {
+            return Ok(());
+        }
+        // Pictures of the old session are drained first.
+        if let Some(next) = self.coded_config(unit) {
+            self.reconfigure(next)?;
+        }
+        self.ensure_session()?;
+        let mut status = self.submit_frame(unit, pts)?;
+        if sys::is_session_lost(status) {
+            // The system took the session away. Replace it here if
+            // decoding can start at this unit, else at the next where
+            // it can; the error tells why there is a gap.
+            self.teardown_session();
+            self.resync = true;
+            if self.is_random_access(unit) {
+                self.ensure_session()?;
+                status = self.submit_frame(unit, pts)?;
+            }
+        }
+        if status != K_OS_STATUS_NO_ERROR {
+            if sys::is_session_lost(status) {
+                self.teardown_session();
+            }
+            self.pull_frames();
+            return Err(vt_error("VTDecompressionSessionDecodeFrame", status));
+        }
+        self.resync = false;
+        self.pull_frames_as(picture_kind(self.framer, unit), pts);
         Ok(())
     }
 
@@ -2318,39 +2401,26 @@ impl Decoder for BlobDecoder {
             FrameSplit::Mpeg2Es => split_mpeg2_access_units(&packet.data),
             FrameSplit::Mpeg4PartTwoEs => split_mpeg4_part_two_access_units(&packet.data),
         };
+        let mut unpaired = Ok(());
         for (idx, unit) in units.iter().enumerate() {
-            // A unit that re-configures the stream (a picture header of
-            // another size, a new configuration record) gets a session
-            // built for it; pictures of the old session are drained first.
-            if self.resync && !self.is_random_access(unit) {
-                continue;
-            }
-            if let Some(next) = self.coded_config(unit) {
-                self.reconfigure(next)?;
-            }
-            self.ensure_session()?;
             let pts = if idx == 0 { packet.pts } else { None };
-            let mut status = self.submit_frame(unit, pts)?;
-            if sys::is_session_lost(status) {
-                // The system took the session away. Replace it here if
-                // decoding can start at this unit, else at the next where
-                // it can; the error tells why there is a gap.
-                self.teardown_session();
-                self.resync = true;
-                if self.is_random_access(unit) {
-                    self.ensure_session()?;
-                    status = self.submit_frame(unit, pts)?;
+            let field = FieldPicture::of(self.framer, unit);
+            // A frame coded as two field pictures is still one frame for
+            // VideoToolbox: both go in one sample, and one image buffer
+            // comes back.
+            if let Some((first, mut both, first_pts)) = self.first_field.take() {
+                if field.is_some_and(|f| first.is_completed_by(f)) {
+                    both.extend_from_slice(unit);
+                    self.decode_unit(&both, first_pts)?;
+                    continue;
                 }
+                // Its error must not cost the current picture.
+                unpaired = unpaired.and(self.decode_unit(&both, first_pts));
             }
-            if status != K_OS_STATUS_NO_ERROR {
-                if sys::is_session_lost(status) {
-                    self.teardown_session();
-                }
-                self.pull_frames();
-                return Err(vt_error("VTDecompressionSessionDecodeFrame", status));
+            match field {
+                Some(field) => self.first_field = Some((field, unit.to_vec(), pts)),
+                None => self.decode_unit(unit, pts)?,
             }
-            self.resync = false;
-            self.pull_frames_as(picture_kind(self.framer, unit), pts);
         }
         // Decoding is synchronous here (no decode flags), so an error the
         // callback recorded for *this* packet is already visible: report
@@ -2359,7 +2429,7 @@ impl Decoder for BlobDecoder {
         if let Some(e) = self.take_error() {
             return Err(e);
         }
-        Ok(())
+        unpaired
     }
 
     fn receive_frame(&mut self) -> Result<Frame> {
@@ -2384,6 +2454,11 @@ impl Decoder for BlobDecoder {
     }
 
     fn flush(&mut self) -> Result<()> {
+        // The other field of the last frame is not coming.
+        let last_field = match self.first_field.take() {
+            Some((_, unit, pts)) => self.decode_unit(&unit, pts),
+            None => Ok(()),
+        };
         if !self.session.is_null()
             && let Ok(vt) = sys::vtable()
         {
@@ -2395,7 +2470,7 @@ impl Decoder for BlobDecoder {
         if let Some(e) = self.take_error() {
             return Err(e);
         }
-        Ok(())
+        last_field
     }
 
     fn reset(&mut self) -> Result<()> {
@@ -2415,6 +2490,7 @@ impl Decoder for BlobDecoder {
         }
         self.output_queue.clear();
         self.held = None;
+        self.first_field = None;
         self.flushed = false;
         Ok(())
     }
@@ -3223,6 +3299,30 @@ mod tests {
         split_mpeg4_part_two_access_units, split_vvc_access_units, split_vvc_nal_units,
         vvc_is_vcl_nut, vvc_nal_unit_type,
     };
+
+    #[test]
+    fn mpeg2_field_pictures_pair_up() {
+        use super::{FieldPicture, FrameSplit::*};
+        // temporal_reference, picture_structure.
+        let unit = |tr: u16, structure: u8| {
+            let mut u = vec![0, 0, 1, 0, (tr >> 2) as u8, (tr << 6) as u8 | 0x08, 0];
+            u.extend([0, 0, 1, 0xB5, 0x8F, 0xFF, 0xF0 | structure, 0]);
+            u
+        };
+        let field = |tr, structure| FieldPicture::of(Mpeg2Es, &unit(tr, structure));
+        assert_eq!(field(5, 3), None, "a frame picture");
+        assert_eq!(FieldPicture::of(Mpeg4PartTwoEs, &unit(5, 1)), None);
+        let (top, bottom) = (field(261, 1).unwrap(), field(261, 2).unwrap());
+        assert!((!top.bottom, bottom.bottom) == (true, true));
+        assert!(top.is_completed_by(bottom) && bottom.is_completed_by(top));
+        assert!(!top.is_completed_by(top));
+        assert!(!top.is_completed_by(field(5, 2).unwrap()));
+        // The sequence extension before the picture is not mistaken for
+        // the picture's own.
+        let sequence = [0, 0, 1, 0xB3, 0, 0, 0, 1, 0xB5, 0x14, 0x8A, 0x00];
+        let with_header = [&sequence[..], &unit(5, 2)].concat();
+        assert!(FieldPicture::of(Mpeg2Es, &with_header).unwrap().bottom);
+    }
 
     /// The time code of a Group of VOP header is not configuration: two
     /// key frames with the same VOL describe the same stream.
