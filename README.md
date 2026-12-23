@@ -196,6 +196,21 @@ requested in the full-range flavour of the pixel format (`420f`, `xf20`,
 …). `output_params().color_signal` reports the range and H.273 code points
 the stream signals (H.264 / HEVC VUI, VP9 and AV1 headers).
 
+### Known differences from the pure-Rust decoders
+
+Measured on an M1 Max with macOS 27.2.1. Progressive H.264 (1080p and 4K,
+with B-pictures) and 8-bit VP9 come out bit-identical. Two clips do not:
+
+* Interlaced H.264 (x264, MBAFF, 1080 lines): 26 of 60 pictures differ, in
+  few samples but by up to nearly the full range. The pure-Rust decoder
+  gives the reference result for all 60.
+* MPEG-2 with B-pictures (720 lines): every picture differs, by 0.19 on
+  average and 58 at most. The pure-Rust decoder stays within 3 of the
+  reference.
+
+The bridge treats these streams like the ones that match, and the cause is
+not known. Use `--no-hwaccel` where exact pictures matter.
+
 ### Output description and mid-stream shape changes
 
 Every decoder implements the core output-description contract:
