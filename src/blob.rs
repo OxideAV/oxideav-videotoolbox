@@ -273,15 +273,6 @@ pub enum FrameSplit {
     /// those hosts open the session even when the bitstream alone wouldn't
     /// have been sufficient (analogous to the MPEG-4 Part 2 ESDS path).
     Av1Whole,
-    /// VVC (H.266) Annex-B elementary stream: split on AUD/PH/VCL boundaries
-    /// (see [`split_vvc_access_units`]) into per-access-unit payloads, with
-    /// leading non-VCL NAL units (DCI / OPI / VPS / SPS / PPS / PREFIX_APS)
-    /// attached to the first access unit so the configuration travels with
-    /// it. The first packet's configuration prefix is additionally wrapped
-    /// in a `VvcDecoderConfigurationRecord` (per ISO/IEC 14496-15 §11.2.4.2)
-    /// and supplied to VT via `SampleDescriptionExtensionAtoms = { "vvcC":
-    /// CFData }`, analogous to the MPEG-4 Part 2 ESDS and AV1 av1C paths.
-    VvcEs,
 }
 
 /// Split an MPEG-2 elementary-stream buffer into per-picture access units.
@@ -1423,9 +1414,6 @@ impl CodedConfig {
     }
 }
 
-/// VVC `SPS_NUT` (H.266 Table 5).
-const VVC_SPS_NUT: u8 = 15;
-
 /// Picture size (`X` × `Y`, T.81 §B.2.2) of the first DCT-process SOF
 /// segment of a JPEG image, `None` without one (or with `Y = 0`, a
 /// height defined later by DNL).
@@ -1571,6 +1559,68 @@ fn carries_mpeg4_vol(prefix: &[u8]) -> bool {
         .any(|w| w[0] == 0 && w[1] == 0 && w[2] == 1 && (0x20..=0x2F).contains(&w[3]))
 }
 
+// ─────────────────────────── Format description ──────────────────────────────
+
+/// `CMVideoFormatDescriptionCreate` for `(codec_type, width, height)`
+/// and, when the decoder needs one, a configuration record: the box body
+/// `atom.1` under its four-character name `atom.0`, in
+/// `kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms`. The
+/// caller owns the result.
+pub(crate) fn create_video_format_description(
+    vt: &sys::Vtable,
+    codec_type: u32,
+    (width, height): (u32, u32),
+    atom: Option<(&str, &[u8])>,
+) -> Result<sys::CMVideoFormatDescriptionRef> {
+    // Both dictionaries need the CFType callbacks `cf_dict1` passes:
+    // without them keys are compared by address, so VT never finds
+    // the entry, and nothing is retained, so releasing our
+    // references right after would leave dangling ones inside.
+    let extensions: sys::CFDictionaryRef = match atom {
+        Some((atom_key, atom_bytes)) => unsafe {
+            let data = sys::cf_data(vt, atom_bytes);
+            let key = sys::cf_string(vt, atom_key);
+            let atoms = sys::cf_dict1(vt, key as sys::CFTypeRef, data as sys::CFTypeRef);
+            let atoms_key = sys::cf_string(vt, "SampleDescriptionExtensionAtoms");
+            let extensions =
+                sys::cf_dict1(vt, atoms_key as sys::CFTypeRef, atoms as sys::CFTypeRef);
+            for owned in [
+                data as sys::CFTypeRef,
+                key as sys::CFTypeRef,
+                atoms as sys::CFTypeRef,
+                atoms_key as sys::CFTypeRef,
+            ] {
+                (vt.cf_release)(owned);
+            }
+            extensions
+        },
+        None => std::ptr::null_mut(),
+    };
+
+    // The description keeps its own copy of the extensions.
+    let mut fmt_desc: sys::CMVideoFormatDescriptionRef = std::ptr::null_mut();
+    let st = unsafe {
+        (vt.cm_video_fmt_create)(
+            std::ptr::null_mut(),
+            codec_type,
+            width as i32,
+            height as i32,
+            extensions,
+            &mut fmt_desc,
+        )
+    };
+    if !extensions.is_null() {
+        unsafe { (vt.cf_release)(extensions) };
+    }
+    if st != K_OS_STATUS_NO_ERROR {
+        return Err(vt_error(
+            &format!("CMVideoFormatDescriptionCreate (codec 0x{codec_type:08x})"),
+            st,
+        ));
+    }
+    Ok(fmt_desc)
+}
+
 // ─────────────────────────── Decoder ─────────────────────────────────────────
 
 /// Blob-style VTDecompressionSession decoder.
@@ -1714,64 +1764,17 @@ impl BlobDecoder {
         }
         let vt = sys::vtable().map_err(|e| Error::unsupported(format!("videotoolbox: {e}")))?;
 
-        // Build the optional extensions dictionary. When `extradata` is
-        // present (the MPEG-4 Part 2 ESDS, the VP9 vpcC, the AV1 av1C or
-        // the VVC vvcC, taken from the first packet), wrap the bytes in
-        // `kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms =
-        // { atom_key: CFData }`. Otherwise pass NULL — the blob path
-        // `(codec_type, width, height)` covers JPEG / ProRes / MPEG-2.
-        //
-        // Both dictionaries need the CFType callbacks `cf_dict1` passes:
-        // without them keys are compared by address, so VT never finds
-        // the entry, and nothing is retained, so releasing our
-        // references right after would leave dangling ones inside.
-        let extensions: sys::CFDictionaryRef = match &self.extradata {
-            Some((atom_key, atom_bytes)) => unsafe {
-                let data = sys::cf_data(vt, atom_bytes);
-                let key = sys::cf_string(vt, atom_key);
-                let atoms = sys::cf_dict1(vt, key as sys::CFTypeRef, data as sys::CFTypeRef);
-                let atoms_key = sys::cf_string(vt, "SampleDescriptionExtensionAtoms");
-                let extensions =
-                    sys::cf_dict1(vt, atoms_key as sys::CFTypeRef, atoms as sys::CFTypeRef);
-                for owned in [
-                    data as sys::CFTypeRef,
-                    key as sys::CFTypeRef,
-                    atoms as sys::CFTypeRef,
-                    atoms_key as sys::CFTypeRef,
-                ] {
-                    (vt.cf_release)(owned);
-                }
-                extensions
-            },
-            None => std::ptr::null_mut(),
-        };
-
-        // Build the format description from (codec_type, width, height)
-        // with the optional extension dictionary attached. The
-        // description keeps its own copy of it.
-        let mut fmt_desc: sys::CMVideoFormatDescriptionRef = std::ptr::null_mut();
-        let st = unsafe {
-            (vt.cm_video_fmt_create)(
-                std::ptr::null_mut(),
-                self.codec_type,
-                self.width as i32,
-                self.height as i32,
-                extensions,
-                &mut fmt_desc,
-            )
-        };
-        if !extensions.is_null() {
-            unsafe { (vt.cf_release)(extensions) };
-        }
-        if st != K_OS_STATUS_NO_ERROR {
-            return Err(vt_error(
-                &format!(
-                    "CMVideoFormatDescriptionCreate (codec 0x{:08x})",
-                    self.codec_type
-                ),
-                st,
-            ));
-        }
+        // The configuration record goes along when there is one (MPEG-4
+        // Part 2 ESDS, VP9 vpcC, AV1 av1C); JPEG, ProRes and MPEG-2 need
+        // none.
+        let fmt_desc = create_video_format_description(
+            vt,
+            self.codec_type,
+            (self.width as u32, self.height as u32),
+            self.extradata
+                .as_ref()
+                .map(|(key, bytes)| (*key, bytes.as_slice())),
+        )?;
 
         // Destination attributes: the pixel format negotiated for the
         // target label (`pixbuf::request_for_label`), keyed by the
@@ -1967,8 +1970,8 @@ impl BlobDecoder {
     /// `max_frame_{width,height}_minus_1`, §5.5) and, for the codecs
     /// whose session takes a configuration record, the record rebuilt
     /// from the unit's in-band headers (AV1 `av1C`, MPEG-4 Part 2
-    /// `esds` from a new VOL, VVC `vvcC`). `None` when the unit carries
-    /// no such header or it matches the live configuration.
+    /// `esds` from a new VOL). `None` when the unit carries no such
+    /// header or it matches the live configuration.
     fn coded_config(&self, unit: &[u8]) -> Option<CodedConfig> {
         let next = self.header_config(unit)?;
         let size_changed = next.size != (self.width, self.height);
@@ -2031,16 +2034,6 @@ impl BlobDecoder {
                 let vol = extract_mpeg4_part_two_vol(unit).filter(|v| carries_mpeg4_vol(v))?;
                 CodedConfig {
                     atom: Some(("esds", build_mpeg4_part_two_esds(vol))),
-                    ..CodedConfig::sized(current)
-                }
-            }
-            FrameSplit::VvcEs => {
-                let prefix = extract_vvc_config_prefix(unit).filter(|p| !p.is_empty())?;
-                if extract_vvc_nals_of_type(prefix, VVC_SPS_NUT).is_empty() {
-                    return None;
-                }
-                CodedConfig {
-                    atom: Some(("vvcC", build_vvc_decoder_config_record(prefix))),
                     ..CodedConfig::sized(current)
                 }
             }
@@ -2279,13 +2272,6 @@ impl Decoder for BlobDecoder {
                         self.extradata = Some(("av1C", build_av1c_config_record(sh)));
                     }
                 }
-                FrameSplit::VvcEs => {
-                    if let Some(prefix) = extract_vvc_config_prefix(&packet.data)
-                        && !prefix.is_empty()
-                    {
-                        self.extradata = Some(("vvcC", build_vvc_decoder_config_record(prefix)));
-                    }
-                }
                 _ => {}
             }
         }
@@ -2299,7 +2285,6 @@ impl Decoder for BlobDecoder {
             FrameSplit::Whole | FrameSplit::Av1Whole => vec![&packet.data[..]],
             FrameSplit::Mpeg2Es => split_mpeg2_access_units(&packet.data),
             FrameSplit::Mpeg4PartTwoEs => split_mpeg4_part_two_access_units(&packet.data),
-            FrameSplit::VvcEs => split_vvc_access_units(&packet.data),
         };
         for (idx, unit) in units.iter().enumerate() {
             // A unit that re-configures the stream (a picture header of
@@ -3166,40 +3151,33 @@ pub fn make_av1_decoder(params: &CodecParameters) -> Result<Box<dyn Decoder>> {
 /// where it exists; no VVC compression session is exposed at the time of
 /// this round, so there is no matching `make_vvc_encoder`.
 ///
-/// ## Framing
+/// ## Framing, parameter sets, display order
 ///
-/// VVC input is an Annex-B elementary stream (per H.266 Annex B). The
-/// `FrameSplit::VvcEs` framer splits the buffer on AUD / PH / VCL
-/// boundaries (see [`split_vvc_access_units`]) into per-access-unit
-/// payloads, attaching any leading DCI / OPI / VPS / SPS / PPS / PREFIX_APS
-/// NAL units to the first access unit so the configuration travels with it.
+/// VVC is a NAL-unit codec like H.264 and HEVC, and shares their decoder
+/// (see [`crate::decoder`]): packets are Annex B or length-prefixed,
+/// pictures come out in the order of their `PicOrderCntVal`, and samples
+/// are handed over with 4-byte lengths, the size the configuration
+/// record announces.
 ///
 /// ## Configuration record (vvcC) — extension-atom path
 ///
-/// On hosts where VT requires the parameter sets out-of-band rather than
-/// extracted from the bitstream prefix, `BlobDecoder` calls
-/// [`extract_vvc_config_prefix`] on the first packet to harvest the
-/// leading non-VCL NAL units, wraps them in a `VvcDecoderConfigurationRecord`
-/// via [`build_vvc_decoder_config_record`] (per ISO/IEC 14496-15
-/// §11.2.4.2.2 — `ptl_present_flag = 0` form, `LengthSizeMinusOne = 3`),
-/// and supplies the blob to `CMVideoFormatDescriptionCreate` via
-/// `kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms = {
-/// "vvcC": CFData }`. This is the same pattern wired in round 7 for
-/// MPEG-4 Part 2's ESDS and round 10 for AV1's av1C.
+/// CoreMedia has no "create from VVC parameter sets", so the format
+/// description gets a `vvcC` atom, the same pattern as the `esds` of
+/// MPEG-4 Part 2 and the `av1C` of AV1. It is the container's own record
+/// (`CodecParameters::extradata`, ISO/IEC 14496-15 §11.2.4.2) as long as
+/// the stream keeps its parameter sets, and one built from the sets with
+/// [`build_vvc_decoder_config_record`] (`ptl_present_flag = 0` form)
+/// otherwise.
 ///
-/// If the first packet contains no leading non-VCL NAL units (e.g. a
-/// mid-stream random-access entry where the decoder context already
-/// exists), [`extract_vvc_config_prefix`] returns `None` and the decoder
-/// reverts to the bare `(codec_type, width, height)` path. The pure-Rust
-/// `oxideav-h266` decoder remains in the registry as a lower-priority
-/// fallback for any host where session creation still fails.
+/// The pure-Rust `oxideav-h266` decoder remains in the registry as a
+/// lower-priority fallback for any host where session creation fails.
 ///
 /// ## Codec id
 ///
 /// `CodecId::new("h266")`, matching the workspace's pure-Rust
 /// `oxideav-h266` codec id.
 pub fn make_vvc_decoder(params: &CodecParameters) -> Result<Box<dyn Decoder>> {
-    BlobDecoder::make_with_framer("h266", K_CM_VIDEO_CODEC_TYPE_VVC, FrameSplit::VvcEs, params)
+    crate::decoder::make_vvc(params)
 }
 
 #[cfg(test)]

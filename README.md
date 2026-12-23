@@ -121,7 +121,7 @@ Users who want to force the pure-Rust path globally can pass `--no-hwaccel` to t
 | VP9          | hardware (M1+)    | — (no VT encoder) | wired (decode-only)     |
 | MPEG-4 Pt 2  | hardware          | — (no VT encoder) | wired (decode-only, VOL→ESDS extension atoms, ≈ 72 dB PSNR_Y) |
 | AV1          | hardware (M3+) / VT-internal SW elsewhere | hardware (M3+) | decode wired (av1C extension-atom); encode roadmap |
-| VVC (H.266)  | hardware (M3+, macOS 26+) / VT-internal SW elsewhere | — (no VT VVC compression session yet) | decode wired (Annex-B splitter + vvcC extension-atom) |
+| VVC (H.266)  | hardware (M3+, macOS 26+) / VT-internal SW elsewhere | — (no VT VVC compression session yet) | decode wired (H.264 / HEVC path + vvcC extension-atom) |
 
 ## Encoder knobs
 
@@ -212,12 +212,12 @@ A shape change re-creates the session where VideoToolbox needs it:
 
 | Codec | Detected from | Re-negotiated |
 |---|---|---|
-| H.264 / HEVC | new SPS (any parameter-set change) | size, chroma format × bit depth (e.g. HEVC Main → Main 10) |
+| H.264 / HEVC / VVC | new SPS (any parameter-set change) | size, chroma format × bit depth (e.g. HEVC Main → Main 10) |
 | JPEG | SOF of each image | size; `YuvJ420P` ⇄ `Gray8` when undeclared |
 | MPEG-2 | sequence header (+ sequence extension) | size |
 | AV1 | new sequence header OBU (`av1C` rebuilt) | size, bit depth, range |
 | VP9 | key-frame uncompressed header (`vpcC` rebuilt) | size, bit depth, range |
-| MPEG-4 Part 2 / VVC | new VOL / parameter sets (`esds` / `vvcC` rebuilt) | record only — the session keeps the container size |
+| MPEG-4 Part 2 | new VOL (`esds` rebuilt) | record only — the session keeps the container size |
 | ProRes | — | none |
 
 MPEG-4 Part 2 and ProRes size switches are refused with an error (every
@@ -229,30 +229,32 @@ picture size.
 
 VideoToolbox returns pictures in decode order on the M-series media
 engine (`kVTDecodeFrame_EnableTemporalProcessing` and the asynchronous
-flag only defer the callbacks). The H.264 / HEVC decoders derive every
-picture's order count from its slice header (`nalparse`: H.264 §8.2.1
-for all three `pic_order_cnt_type`s, H.265 §8.3.1) and hold pictures in
+flag only defer the callbacks). The H.264 / HEVC / VVC decoders derive
+every picture's order count from its slice or picture header (`nalparse`:
+H.264 §8.2.1 for all three `pic_order_cnt_type`s, H.265 and H.266
+§8.3.1) and hold pictures in
 a buffer sorted by order count, releasing them when the stream's reorder
 depth is exceeded (H.264 VUI `max_num_reorder_frames`, else the level's
-`MaxDpbFrames`; H.265 `sps_max_num_reorder_pics`), when the container's
+`MaxDpbFrames`; H.265 `sps_max_num_reorder_pics`; H.266
+`dpb_max_num_reorder_pics`), when the container's
 decode timeline (`dts < pts` seen; only for streams that do not state
 their reorder depth) proves them due, at a new coded video
 sequence, and in full at `flush`. An H.264 picture with
 `memory_management_control_operation` 5 starts a sequence for this
 purpose, like an IDR picture. RASL pictures
-of the CRA picture decoding starts at are passed over (H.265 §8.3.3).
+of the CRA picture decoding starts at are passed over (H.265 / H.266
+§8.3.3).
 
 MPEG-2 reference pictures wait for the next reference picture, so
 B-pictures come out ahead of it.
 
 JPEG, ProRes, VP9, AV1 and MPEG-4 Part 2, whose B-VOPs the system decoder
-does not take, are delivered as decoded; so is VVC, whose pictures are
-therefore still in decode order when the stream reorders them.
+does not take, are delivered as decoded.
 
 ### Decoder framing details
 
-H.264 / HEVC accept both framings: the `avcC` / `hvcC` configuration
-record (or Annex-B parameter sets) in `CodecParameters::extradata`
+H.264 / HEVC / VVC accept both framings: the `avcC` / `hvcC` / `vvcC`
+configuration record (or Annex-B parameter sets) in `CodecParameters::extradata`
 builds the session at construction. In-band parameter sets are filed by
 id next to the others; when they change, the session is offered the new
 description and re-created only if it does not accept it. HEVC layers
@@ -285,8 +287,6 @@ Codecs whose elementary stream is not pre-framed get an in-codec
 * `FrameSplit::Mpeg4PartTwoEs` — splits MPEG-4 Part 2 on VOP start
   codes (`00 00 01 B6`), attaching preceding VOS / VO / VOL / GOV /
   user-data headers to the first VOP.
-* `FrameSplit::VvcEs` — splits VVC (H.266) per H.266 Annex B, opening
-  a new access unit on an AUD / PH repeat or a VCL NAL.
 
 Container-framed codecs (VP9, AV1) use `FrameSplit::Whole` — one
 demuxed `Packet` is one access unit.
@@ -296,7 +296,10 @@ out-of-band, the bridge harvests the leading non-VCL configuration
 prefix from the first packet and supplies it through
 `kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms`: an
 ISO/IEC 14496-1 ESDS blob keyed `"esds"` for MPEG-4 Part 2, a `vpcC`
-record for VP9, an `av1C` record for AV1, and a `vvcC` record for VVC.
+record for VP9 and an `av1C` record for AV1. VVC goes the same way:
+CoreMedia has no "create from parameter sets" for it, so the description
+gets the container's `vvcC` record, or one built from the parameter sets
+once they differ.
 The public `blob`
 module exposes the NAL / OBU walkers and config-record builders these
 paths use.

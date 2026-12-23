@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Register HEVC as `h265` and MPEG-4 Part 2 as `mpeg4video`, the ids files arrive with
 - H.264 pictures after a `memory_management_control_operation` 5 come out in display order
 - H.264 frames coded as two fields are submitted and returned as one frame
+- VVC: display order, length-prefixed samples, the container's `vvcC` record
 
 ## [0.0.7](https://github.com/OxideAV/oxideav-videotoolbox/compare/v0.0.6...v0.0.7) - 2026-12-13
 

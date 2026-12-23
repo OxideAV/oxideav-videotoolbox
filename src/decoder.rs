@@ -1,16 +1,18 @@
-//! VTDecompressionSession-backed H.264 and HEVC decoders.
+//! VTDecompressionSession-backed H.264, HEVC and VVC decoders.
 //!
 //! # Design
 //!
-//! Both decoders share one NAL-stream core ([`NalVtDecoder`]):
+//! The decoders share one NAL-stream core ([`NalVtDecoder`]):
 //!
 //! * **Parameter sets** come from the container's configuration record
 //!   in `CodecParameters::extradata` (`avcC` per ISO/IEC 14496-15 §5.3.3,
-//!   `hvcC` per §8.3.3, or Annex-B-framed parameter sets) *and* from the
-//!   stream itself. The `CMVideoFormatDescription` is built from them
-//!   with `CMVideoFormatDescriptionCreateFromH264ParameterSets` /
-//!   `…HEVCParameterSets`, and the session is re-created when the
-//!   active parameter sets change mid-stream.
+//!   `hvcC` per §8.3.3, `vvcC` per §11.2.4, or Annex-B-framed parameter
+//!   sets) *and* from the stream itself. The `CMVideoFormatDescription`
+//!   is built from them with
+//!   `CMVideoFormatDescriptionCreateFromH264ParameterSets` /
+//!   `…HEVCParameterSets`, or around a `vvcC` atom for VVC, and the
+//!   session is re-created when the active parameter sets change
+//!   mid-stream.
 //! * **Framing** is detected per packet: a packet that starts with an
 //!   Annex-B start code is split on start codes (and, when it carries
 //!   several coded pictures, into access units on the §7.4.1.2.3 /
@@ -59,10 +61,11 @@ use oxideav_core::{
     Result, VideoFrame,
 };
 
+use crate::blob;
 use crate::encoder::{HardwareMode, build_hw_spec_dict, parse_hardware_mode, vt_error};
 use crate::nalparse::{
-    BitReader, H264PocState, H264Pps, H264Sps, HevcPocState, HevcPps, HevcSps, h264_slice_info,
-    has_mmco5, hevc_slice_info,
+    BitReader, H264PocState, H264Pps, H264Sps, HevcPocState, HevcPps, HevcSps, VvcPocState, VvcSps,
+    h264_slice_info, has_mmco5, hevc_slice_info, vvc_picture_info, vvc_pps_ids,
 };
 use crate::pixbuf;
 use crate::shape::{Shape, ShapeTracker};
@@ -186,12 +189,13 @@ pub fn packet_nals(buf: &[u8], length_size: Option<usize>) -> Vec<&[u8]> {
     }
 }
 
-/// Which of the two NAL-stream codecs a [`NalVtDecoder`] drives.
+/// Which of the NAL-stream codecs a [`NalVtDecoder`] drives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NalCodec {
     H264,
     Hevc,
+    Vvc,
 }
 
 impl NalCodec {
@@ -199,6 +203,7 @@ impl NalCodec {
         match self {
             NalCodec::H264 => "h264",
             NalCodec::Hevc => "h265",
+            NalCodec::Vvc => "h266",
         }
     }
 
@@ -207,6 +212,7 @@ impl NalCodec {
         match self {
             NalCodec::H264 => nal.first().map(|b| b & 0x1F),
             NalCodec::Hevc => (nal.len() >= 2).then(|| (nal[0] >> 1) & 0x3F),
+            NalCodec::Vvc => nal.get(1).map(|b| b >> 3),
         }
     }
 
@@ -215,6 +221,7 @@ impl NalCodec {
         match self {
             NalCodec::H264 => (1..=5).contains(&nal_type),
             NalCodec::Hevc => nal_type <= 31,
+            NalCodec::Vvc => nal_type <= 11,
         }
     }
 
@@ -226,6 +233,9 @@ impl NalCodec {
             (NalCodec::Hevc, 32) => Some(0),
             (NalCodec::Hevc, 33) => Some(1),
             (NalCodec::Hevc, 34) => Some(2),
+            (NalCodec::Vvc, 14) => Some(0),
+            (NalCodec::Vvc, 15) => Some(1),
+            (NalCodec::Vvc, 16) => Some(2),
             _ => None,
         }
     }
@@ -237,6 +247,9 @@ impl NalCodec {
             (NalCodec::H264, _) => H264Pps::parse(nal).map(|p| p.id),
             // vps_video_parameter_set_id: the first four payload bits.
             (NalCodec::Hevc, 0) => nal.get(2).map(|b| u32::from(b >> 4)),
+            // So are the VPS and SPS ids of H.266.
+            (NalCodec::Vvc, 0 | 1) => nal.get(2).map(|b| u32::from(b >> 4)),
+            (NalCodec::Vvc, _) => vvc_pps_ids(nal).map(|(id, _)| id),
             (NalCodec::Hevc, 1) => HevcSps::parse(nal).map(|s| s.id),
             (NalCodec::Hevc, _) => HevcPps::parse(nal).map(|p| p.id),
         }
@@ -250,17 +263,19 @@ impl NalCodec {
         match self {
             NalCodec::H264 => true,
             NalCodec::Hevc => nal.len() < 2 || (nal[0] & 1 == 0 && nal[1] >> 3 == 0),
+            NalCodec::Vvc => nal.first().is_none_or(|b| b & 0x3F == 0),
         }
     }
 
     /// `true` when decoding can start at this access unit: an IDR
     /// picture or a recovery point SEI message (H.264 §D.2.8), an H.265
-    /// IRAP picture.
+    /// IRAP picture, an H.266 IRAP or GDR picture.
     fn is_random_access(self, unit: &[&[u8]]) -> bool {
         unit.iter().any(|nal| match (self, self.nal_type(nal)) {
             (NalCodec::H264, Some(5)) => true,
             (NalCodec::H264, Some(6)) => has_recovery_point(&nal[1..]),
             (NalCodec::Hevc, Some(t)) => (16..=23).contains(&t),
+            (NalCodec::Vvc, Some(t)) => (7..=11).contains(&t),
             _ => false,
         })
     }
@@ -269,22 +284,27 @@ impl NalCodec {
     /// §7.4.1.2.4 (`first_mb_in_slice == 0`, the first `ue(v)` of the
     /// slice header, i.e. the first bit after the NAL header is 1);
     /// H.265 §7.4.2.4.4 (`first_slice_segment_in_pic_flag`, the first
-    /// bit after the two-byte NAL header).
+    /// bit after the two-byte NAL header); H.266 §7.4.2.4.3
+    /// (`sh_picture_header_in_slice_header_flag`, the same bit: such a
+    /// slice is a whole picture, any other follows a `PH_NUT` unit).
     pub fn starts_picture(self, nal: &[u8]) -> bool {
         match self {
             NalCodec::H264 => nal.len() >= 2 && nal[1] & 0x80 != 0,
-            NalCodec::Hevc => nal.len() >= 3 && nal[2] & 0x80 != 0,
+            NalCodec::Hevc | NalCodec::Vvc => nal.len() >= 3 && nal[2] & 0x80 != 0,
         }
     }
 
     /// `true` for the non-VCL NAL unit types that may only precede the
     /// first VCL NAL unit of an access unit (H.264 §7.4.1.2.3: AUD, SPS,
     /// PPS, SEI, prefix / subset-SPS / DPS types 14–18; H.265 §7.4.2.4.4:
-    /// VPS, SPS, PPS, AUD, prefix SEI, reserved 41–44).
+    /// VPS, SPS, PPS, AUD, prefix SEI, reserved 41–44; H.266
+    /// §7.4.2.4.3: OPI, DCI, VPS, SPS, PPS, prefix APS, PH, AUD, prefix
+    /// SEI, reserved 26, unspecified 28–29).
     pub fn starts_access_unit(self, nal_type: u8) -> bool {
         match self {
             NalCodec::H264 => matches!(nal_type, 6..=9 | 14..=18),
             NalCodec::Hevc => matches!(nal_type, 32..=35 | 39 | 41..=44),
+            NalCodec::Vvc => matches!(nal_type, 12..=17 | 19 | 20 | 23 | 26 | 28 | 29),
         }
     }
 }
@@ -352,6 +372,9 @@ pub struct ParamSets {
     pub sets: [Vec<Vec<u8>>; 3],
     /// `lengthSizeMinusOne + 1` of the record, when one was parsed.
     pub length_size: Option<usize>,
+    /// The container's `vvcC` record, for as long as `sets` is what it
+    /// says: it also states profile, tier and level.
+    pub vvcc: Option<Vec<u8>>,
 }
 
 impl ParamSets {
@@ -367,6 +390,7 @@ impl ParamSets {
         if set.iter().any(|n| n == nal) {
             return;
         }
+        self.vvcc = None;
         let Some(id) = codec.param_set_id(slot, nal) else {
             // Unreadable: take it for the whole story.
             *set = vec![nal.to_vec()];
@@ -395,7 +419,9 @@ impl ParamSets {
     }
 
     /// Parse `extradata`: an `avcC` record (ISO/IEC 14496-15 §5.3.3.1.2),
-    /// an `hvcC` record (§8.3.3.1.2), or Annex-B-framed parameter sets.
+    /// an `hvcC` record (§8.3.3.1.2), a `vvcC` record (§11.2.4.2, with
+    /// or without the version / flags word of its box), or
+    /// Annex-B-framed parameter sets.
     /// Returns `None` when nothing usable was found.
     pub fn from_extradata(codec: NalCodec, extradata: &[u8]) -> Option<Self> {
         if extradata.is_empty() {
@@ -413,6 +439,7 @@ impl ParamSets {
         match codec {
             NalCodec::H264 => parse_avcc(extradata),
             NalCodec::Hevc => parse_hvcc(extradata),
+            NalCodec::Vvc => parse_vvcc(extradata),
         }
     }
 }
@@ -477,6 +504,65 @@ fn parse_hvcc(buf: &[u8]) -> Option<ParamSets> {
             pos += len;
             if let Some(slot) = NalCodec::Hevc.param_set_slot(nal_type)
                 && NalCodec::Hevc.is_base_layer(nal)
+            {
+                ps.sets[slot].push(nal.to_vec());
+            }
+        }
+    }
+    ps.is_complete().then_some(ps)
+}
+
+/// `VvcDecoderConfigurationRecord`: `0b11111` + LengthSizeMinusOne (2
+/// bits) + ptl_present_flag, the profile / tier / level block when that
+/// is set, num_of_arrays (1), then per array: array_completeness /
+/// NAL_unit_type (1), num_nalus (2, absent for DCI and OPI, which come
+/// alone), each NAL as (u16 length, bytes).
+fn parse_vvcc(buf: &[u8]) -> Option<ParamSets> {
+    let record = buf.strip_prefix(&[0, 0, 0, 0]).unwrap_or(buf);
+    let first = *record.first()?;
+    if first >> 3 != 0b1_1111 {
+        return None;
+    }
+    let mut ps = ParamSets {
+        length_size: Some(usize::from(first >> 1 & 3) + 1),
+        vvcc: Some(record.to_vec()),
+        ..Default::default()
+    };
+    let mut pos = 1;
+    if first & 1 != 0 {
+        // ols_idx (9), num_sublayers (3), constant_frame_rate (2),
+        // chroma_format_idc (2), bit_depth_minus8 (3), reserved (5).
+        let num_sublayers = *record.get(pos + 1)? >> 4 & 7;
+        pos += 3;
+        // VvcPTLRecord: reserved (2) + num_bytes_constraint_info (6),
+        // profile + tier (1), level (1), the constraint bytes, one flag
+        // per sublayer below the highest (1), the levels those announce,
+        // ptl_num_sub_profiles (1) and as many u32.
+        pos += 3 + usize::from(*record.get(pos)? & 0x3F);
+        if num_sublayers > 1 {
+            pos += 1 + record.get(pos)?.count_ones() as usize;
+        }
+        pos += 1 + 4 * usize::from(*record.get(pos)?);
+        pos += 6; // max_picture_width, max_picture_height, avg_frame_rate
+    }
+    let num_arrays = *record.get(pos)?;
+    pos += 1;
+    for _ in 0..num_arrays {
+        let nal_type = *record.get(pos)? & 0x1F;
+        pos += 1;
+        let count = if matches!(nal_type, 12 | 13) {
+            1
+        } else {
+            pos += 2;
+            read_u16(record, pos - 2)?
+        };
+        for _ in 0..count {
+            let len = read_u16(record, pos)?;
+            pos += 2;
+            let nal = record.get(pos..pos + len)?;
+            pos += len;
+            if let Some(slot) = NalCodec::Vvc.param_set_slot(nal_type)
+                && NalCodec::Vvc.is_base_layer(nal)
             {
                 ps.sets[slot].push(nal.to_vec());
             }
@@ -844,6 +930,12 @@ enum OrderState {
         pps: HashMap<u32, HevcPps>,
         poc: HevcPocState,
     },
+    Vvc {
+        sps: HashMap<u32, VvcSps>,
+        /// SPS id by PPS id.
+        pps: HashMap<u32, u32>,
+        poc: VvcPocState,
+    },
 }
 
 impl OrderState {
@@ -859,6 +951,11 @@ impl OrderState {
                 sps: HashMap::new(),
                 pps: HashMap::new(),
                 poc: HevcPocState::new(),
+            },
+            NalCodec::Vvc => OrderState::Vvc {
+                sps: HashMap::new(),
+                pps: HashMap::new(),
+                poc: VvcPocState::new(),
             },
         }
     }
@@ -898,20 +995,35 @@ impl OrderState {
                 }
                 _ => {}
             },
+            OrderState::Vvc { sps, pps, .. } => match slot {
+                1 => {
+                    if let Some(s) = VvcSps::parse(nal) {
+                        sps.insert(s.id, s);
+                    }
+                }
+                2 => pps.extend(vvc_pps_ids(nal)),
+                _ => {}
+            },
         }
     }
 
     /// The id of the SPS the picture starting with `vcl` refers to.
-    fn sps_id(&self, vcl: &[u8]) -> Option<u32> {
+    /// `header` is the NAL unit with its picture header (H.266), or
+    /// `vcl` itself.
+    fn sps_id(&self, vcl: &[u8], header: &[u8]) -> Option<u32> {
         match self {
             OrderState::H264 { sps, pps, .. } => h264_slice_info(vcl, sps, pps).map(|i| i.sps_id),
             OrderState::Hevc { sps, pps, .. } => hevc_slice_info(vcl, sps, pps).map(|i| i.sps_id),
+            OrderState::Vvc { sps, pps, .. } => {
+                vvc_picture_info(vcl, header, sps, pps).map(|i| i.sps_id)
+            }
         }
     }
 
-    /// Place of the picture whose first VCL NAL unit is `vcl`. `None`
-    /// when the slice header cannot be read.
-    fn picture(&mut self, vcl: &[u8]) -> Option<PictureOrder> {
+    /// Place of the picture whose first VCL NAL unit is `vcl` (`header`
+    /// as for [`Self::sps_id`]). `None` when the slice header cannot be
+    /// read.
+    fn picture(&mut self, vcl: &[u8], header: &[u8]) -> Option<PictureOrder> {
         match self {
             OrderState::H264 {
                 sps,
@@ -952,24 +1064,39 @@ impl OrderState {
                     depth_is_exact: true,
                 })
             }
+            OrderState::Vvc { sps, pps, poc } => {
+                let info = vvc_picture_info(vcl, header, sps, pps)?;
+                let s = sps.get(&info.sps_id)?;
+                let (count, starts_sequence) = poc.next(s, &info);
+                Some(PictureOrder {
+                    count,
+                    starts_sequence,
+                    field: None,
+                    depth: s.reorder_depth(),
+                    depth_is_exact: s.max_num_reorder_pics.is_some(),
+                })
+            }
         }
     }
 
     /// `true` for a picture that is not to be output because what it
-    /// refers to is missing: an H.265 RASL picture (types 8 / 9) of an
-    /// IRAP picture decoding started at (§8.3.3).
+    /// refers to is missing: a RASL picture (H.265 types 8 / 9, H.266
+    /// type 3) of an IRAP picture decoding started at (§8.3.3).
     fn is_skipped(&self, nal_type: u8) -> bool {
         match self {
             OrderState::H264 { .. } => false,
             OrderState::Hevc { poc, .. } => matches!(nal_type, 8 | 9) && poc.skip_rasl,
+            OrderState::Vvc { poc, .. } => nal_type == 3 && poc.skip_rasl,
         }
     }
 
     /// An end-of-sequence / end-of-bitstream NAL unit: the next IRAP
     /// starts a new sequence (H.265 `NoRaslOutputFlag`).
     fn end_of_sequence(&mut self) {
-        if let OrderState::Hevc { poc, .. } = self {
-            poc.sequence_start_pending = true;
+        match self {
+            OrderState::H264 { .. } => {}
+            OrderState::Hevc { poc, .. } => poc.sequence_start_pending = true,
+            OrderState::Vvc { poc, .. } => poc.sequence_start_pending = true,
         }
     }
 
@@ -978,15 +1105,18 @@ impl OrderState {
         match self {
             OrderState::H264 { .. } => H264Sps::parse(nal)?.pixel_format(),
             OrderState::Hevc { .. } => HevcSps::parse(nal)?.pixel_format(),
+            OrderState::Vvc { .. } => VvcSps::parse(nal)?.pixel_format(),
         }
     }
 }
 
 /// Colour signal an SPS NAL unit (header included) states in its VUI
-/// (H.264 §E.2.1, H.265 §E.3.1); unspecified when it has none.
+/// (H.264 §E.2.1, H.265 §E.3.1, H.274 §7.2); unspecified when it has
+/// none.
 fn sps_color(codec: NalCodec, nal: &[u8]) -> ColorSignal {
     match codec {
         NalCodec::H264 => H264Sps::parse(nal).map(|s| s.color),
+        NalCodec::Vvc => VvcSps::parse(nal).map(|s| s.color),
         NalCodec::Hevc => oxideav_bitstream::hevc::parse_sps_nal(nal)
             .ok()
             .and_then(|s| s.vui)
@@ -1009,8 +1139,8 @@ fn sps_color(codec: NalCodec, nal: &[u8]) -> ColorSignal {
 
 /// Output picture size an SPS NAL unit (header included) describes:
 /// the coded size minus the H.264 frame-cropping rectangle
-/// (§7.4.2.1.1, eq. 7-19 … 7-22) or the H.265 conformance window
-/// (§7.4.3.2.1). `None` when the SPS does not parse.
+/// (§7.4.2.1.1, eq. 7-19 … 7-22) or the H.265 / H.266 conformance
+/// window (§7.4.3.2.1, §7.4.3.4). `None` when the SPS does not parse.
 #[doc(hidden)]
 pub fn sps_output_size(codec: NalCodec, nal: &[u8]) -> Option<(u32, u32)> {
     let (w, h) = match codec {
@@ -1022,13 +1152,35 @@ pub fn sps_output_size(codec: NalCodec, nal: &[u8]) -> Option<(u32, u32)> {
             let s = oxideav_bitstream::hevc::parse_sps_nal(nal).ok()?;
             (s.display_width(), s.display_height())
         }
+        NalCodec::Vvc => VvcSps::parse(nal)?.size,
     };
     (w > 0 && h > 0).then_some((w, h))
 }
 
+/// `vvcC` box body (version / flags word, then the record) for `params`:
+/// the container's record, or one built from the parameter sets. Either
+/// way it announces the 4-byte lengths samples are re-framed with.
+fn vvcc_atom(params: &ParamSets) -> Vec<u8> {
+    const LENGTH_SIZE_MINUS_ONE: u8 = 3 << 1;
+    let mut record = params.vvcc.clone().unwrap_or_else(|| {
+        let annex_b: Vec<u8> = params
+            .sets
+            .iter()
+            .flatten()
+            .flat_map(|nal| [&[0, 0, 1], &nal[..]].concat())
+            .collect();
+        blob::build_vvc_decoder_config_record(&annex_b)
+    });
+    if let Some(first) = record.first_mut() {
+        *first |= LENGTH_SIZE_MINUS_ONE;
+    }
+    record.splice(..0, [0; 4]);
+    record
+}
+
 // ─────────────────────────── Shared NAL-stream decoder ───────────────────────
 
-/// The H.264 / HEVC decoder core (see the module docs).
+/// The H.264 / HEVC / VVC decoder core (see the module docs).
 pub struct NalVtDecoder {
     codec: NalCodec,
     codec_id: CodecId,
@@ -1237,6 +1389,20 @@ impl NalVtDecoder {
                     )
                 },
             ),
+            // CoreMedia has no VVC counterpart of the two above.
+            NalCodec::Vvc => {
+                let (width, height) = self.params.sets[1]
+                    .first()
+                    .and_then(|sps| sps_output_size(NalCodec::Vvc, sps))
+                    .ok_or_else(|| Error::invalid("videotoolbox: unreadable VVC SPS"))?;
+                let atom = vvcc_atom(&self.params);
+                return blob::create_video_format_description(
+                    vt,
+                    blob::K_CM_VIDEO_CODEC_TYPE_VVC,
+                    (width, height),
+                    Some(("vvcC", &atom)),
+                );
+            }
         };
         if st != K_OS_STATUS_NO_ERROR {
             return Err(vt_error(call, st));
@@ -1539,6 +1705,7 @@ impl Decoder for NalVtDecoder {
         for (idx, unit) in units.iter().enumerate() {
             let mut vcl: Vec<&[u8]> = Vec::with_capacity(unit.len());
             let mut first_vcl: Option<(u8, &[u8])> = None;
+            let mut picture_header: Option<&[u8]> = None;
             for &nal in unit {
                 let Some(t) = self.codec.nal_type(nal) else {
                     continue;
@@ -1554,8 +1721,12 @@ impl Decoder for NalVtDecoder {
                         self.order.file(slot, nal);
                     }
                     None => {
-                        if self.codec == NalCodec::Hevc && matches!(t, 36 | 37) {
-                            self.order.end_of_sequence();
+                        match (self.codec, t) {
+                            (NalCodec::Hevc, 36 | 37) | (NalCodec::Vvc, 21 | 22) => {
+                                self.order.end_of_sequence();
+                            }
+                            (NalCodec::Vvc, 19) => picture_header = Some(nal),
+                            _ => {}
                         }
                         if self.codec.is_vcl(t) && first_vcl.is_none() {
                             first_vcl = Some((t, nal));
@@ -1568,6 +1739,7 @@ impl Decoder for NalVtDecoder {
                 // No coded picture here (parameter sets / SEI / AUD only).
                 continue;
             };
+            let header = picture_header.unwrap_or(first_vcl);
             let random_access = self.codec.is_random_access(unit);
             if self.resync && random_access {
                 // Decoding starts over here, as at the head of a stream.
@@ -1576,10 +1748,10 @@ impl Decoder for NalVtDecoder {
 
             // Order count and sequence bookkeeping, for skipped pictures
             // too: later ones count from them.
-            if let Some(id) = self.order.sps_id(first_vcl) {
+            if let Some(id) = self.order.sps_id(first_vcl, header) {
                 self.params.activate_sps(self.codec, id);
             }
-            let order = self.order.picture(first_vcl);
+            let order = self.order.picture(first_vcl, header);
             let field = order.as_ref().and_then(|p| p.field);
             let poc = order.map(|p| {
                 if p.starts_sequence {
@@ -1727,6 +1899,16 @@ impl H264VtDecoder {
     }
 }
 
+/// VVC (H.266) decoder factory.
+pub(crate) fn make_vvc(params: &CodecParameters) -> Result<Box<dyn Decoder>> {
+    if params.width.unwrap_or(0) == 0 || params.height.unwrap_or(0) == 0 {
+        return Err(Error::invalid(
+            "VVC decoder requires width/height in CodecParameters",
+        ));
+    }
+    NalVtDecoder::make(NalCodec::Vvc, params)
+}
+
 /// HEVC decoder factory (kept as a type for the historical API; the
 /// implementation is [`NalVtDecoder`]).
 pub struct HevcVtDecoder;
@@ -1819,6 +2001,22 @@ mod tests {
         );
         assert_eq!(units.len(), 3);
         assert_eq!(units[1], vec![trail_first, trail_more]);
+
+        // VVC: a picture is a PH unit and its slices, or one slice that
+        // carries the picture header; what precedes it goes with it.
+        let nal = |t: u8, first: u8| vec![0, t << 3 | 1, first];
+        let (sps, aps, ph) = (nal(15, 1), nal(17, 1), nal(19, 0x80));
+        let (slice, whole, suffix) = (nal(0, 0x40), nal(0, 0x80), nal(24, 1));
+        let stream = [
+            &sps, &ph, &slice, &slice, &suffix, &aps, &ph, &slice, &whole, &whole,
+        ];
+        let stream: Vec<&[u8]> = stream.iter().map(|n| &n[..]).collect();
+        let units = split_access_units(NalCodec::Vvc, &stream);
+        assert_eq!(
+            units.iter().map(Vec::len).collect::<Vec<_>>(),
+            [5, 3, 1, 1],
+            "{units:?}"
+        );
     }
 
     /// Sets of different ids live side by side, one with a known id
@@ -1927,6 +2125,39 @@ mod tests {
             ps.sets,
             [vec![vps.to_vec()], vec![sps.to_vec()], vec![pps.to_vec()]]
         );
+
+        // vvcC: with a profile / tier / level block (one constraint
+        // byte, one sublayer level, one sub-profile), 2-byte lengths, an
+        // OPI array (which has no count), an APS the sets leave out, and
+        // the version / flags word of the box or not.
+        let mut vvcc = vec![0b1111_1011, 0x00, 0b0010_0101, 0x1F, 0x01, 0x02, 0x33, 0x00];
+        vvcc.extend([0x80, 0x22, 1, 0, 0, 0, 7, 0, 64, 0, 48, 0, 0, 5]);
+        vvcc.extend([0x0C, 0, 2, 0x00, 0x61]);
+        let (vps, sps, pps): (&[u8], &[u8], &[u8]) = (&[0, 0x71, 1], &[0, 0x79, 2], &[0, 0x81, 3]);
+        for (t, n) in [(14u8, vps), (15, sps), (16, pps), (17, &[0, 0x89, 4])] {
+            vvcc.extend([0x80 | t, 0, 1, 0, n.len() as u8]);
+            vvcc.extend_from_slice(n);
+        }
+        let ps = ParamSets::from_extradata(NalCodec::Vvc, &vvcc).expect("vvcC");
+        assert_eq!(ps.length_size, Some(2));
+        assert_eq!(
+            ps.sets,
+            [vec![vps.to_vec()], vec![sps.to_vec()], vec![pps.to_vec()]]
+        );
+        let boxed = [&[0; 4], &vvcc[..]].concat();
+        assert_eq!(
+            ParamSets::from_extradata(NalCodec::Vvc, &boxed),
+            Some(ps.clone())
+        );
+        assert!(ParamSets::from_extradata(NalCodec::Vvc, &vvcc[..40]).is_none());
+        // The record goes to CoreMedia as it came, but for the lengths.
+        let mut atom = boxed;
+        atom[4] = 0xFF;
+        assert_eq!(vvcc_atom(&ps), atom);
+        // A set it does not have makes it stale.
+        let mut ps = ps;
+        ps.file(NalCodec::Vvc, 2, &[0, 0x81, 0xF3]);
+        assert_eq!(vvcc_atom(&ps)[..6], [0, 0, 0, 0, 0xFE, 3]);
 
         // Annex-B extradata is accepted too; empty is None.
         let mut annexb = vec![0, 0, 0, 1];

@@ -1,4 +1,4 @@
-//! Just enough H.264 / H.265 header parsing to put VideoToolbox's output
+//! Just enough H.264 / H.265 / H.266 header parsing to put VideoToolbox's output
 //! back into display order.
 //!
 //! VideoToolbox hands decoded pictures back in *decode* order (measured
@@ -7,10 +7,10 @@
 //! presentation stamps say). The pure-Rust decoders emit display order,
 //! so the bridge derives each picture's order count from its slice
 //! header — ITU-T H.264 §8.2.1 (all three `pic_order_cnt_type`s) and
-//! ITU-T H.265 §8.3.1 — and holds pictures in a bounded buffer sized by
+//! ITU-T H.265 / H.266 §8.3.1 — and holds pictures in a bounded buffer sized by
 //! the stream's own reorder depth (H.264 VUI `max_num_reorder_frames`,
 //! else the level's `MaxDpbFrames` per Table A-1; H.265
-//! `sps_max_num_reorder_pics`).
+//! `sps_max_num_reorder_pics`; H.266 `dpb_max_num_reorder_pics`).
 //!
 //! Only the syntax elements on the way to those values are read: SPS
 //! §7.3.2.1.1 (with the scaling lists and VUI walked over), PPS §7.3.2.2
@@ -845,6 +845,235 @@ impl HevcPocState {
     }
 }
 
+// ─────────────────────────── H.266 ────────────────────────────────────────────
+
+/// The H.266 sequence parameter set fields this crate uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VvcSps {
+    pub id: u32,
+    pub chroma_format_idc: u32,
+    pub bit_depth: u32,
+    pub log2_max_pic_order_cnt_lsb: u32,
+    /// Bits of `ph_poc_msb_cycle_val`, when picture headers can have one.
+    pub poc_msb_cycle_len: Option<u32>,
+    /// `ph_extra_bit`s in every picture header.
+    pub num_extra_ph_bits: u32,
+    /// `dpb_max_num_reorder_pics` of the highest sublayer; `None` when
+    /// the VPS holds the DPB parameters.
+    pub max_num_reorder_pics: Option<u32>,
+    /// Largest picture size, less the conformance window.
+    pub size: (u32, u32),
+    /// VUI colour description; unspecified when absent.
+    pub color: ColorSignal,
+}
+
+impl VvcSps {
+    /// Read an SPS NAL unit (two header bytes included), §7.3.2.4.
+    pub fn parse(nal: &[u8]) -> Option<Self> {
+        let s = oxideav_bitstream::h266::parse_sps(nal).ok()?;
+        let (left, right, top, bottom) = s.sps_conf_win_offsets.unwrap_or_default();
+        // The window counts chroma samples (SubWidthC, SubHeightC).
+        let (sub_x, sub_y) = match s.sps_chroma_format_idc {
+            1 => (2, 2),
+            2 => (2, 1),
+            _ => (1, 1),
+        };
+        let crop = |size: u32, a: u32, b: u32, unit: u32| {
+            a.checked_add(b)
+                .and_then(|n| n.checked_mul(unit))
+                .and_then(|n| size.checked_sub(n))
+        };
+        Some(VvcSps {
+            id: s.sps_seq_parameter_set_id.into(),
+            chroma_format_idc: s.sps_chroma_format_idc.into(),
+            bit_depth: s.bit_depth(),
+            log2_max_pic_order_cnt_lsb: s.poc_lsb_width(),
+            poc_msb_cycle_len: s.sps_poc_msb_cycle_len_minus1.map(|n| n + 1),
+            num_extra_ph_bits: s
+                .sps_extra_ph_bit_present_flags
+                .iter()
+                .map(|&f| u32::from(f))
+                .sum(),
+            max_num_reorder_pics: s
+                .dpb_parameters
+                .and_then(|d| d.entries.last().map(|e| e.dpb_max_num_reorder_pics)),
+            size: (
+                crop(s.sps_pic_width_max_in_luma_samples, left, right, sub_x)?,
+                crop(s.sps_pic_height_max_in_luma_samples, top, bottom, sub_y)?,
+            ),
+            color: s
+                .vui_payload
+                .and_then(|v| parse_vvc_vui(&v))
+                .unwrap_or_default(),
+        })
+    }
+
+    pub fn pixel_format(&self) -> Option<PixelFormat> {
+        layout_label(self.chroma_format_idc, self.bit_depth)
+    }
+
+    /// The stated depth, else the largest DPB there is (§A.4.2).
+    pub fn reorder_depth(&self) -> usize {
+        self.max_num_reorder_pics.unwrap_or(16).min(16) as usize
+    }
+}
+
+/// Colour description of a `vui_parameters( )` payload (ITU-T H.274
+/// §7.2), `None` when it has none.
+fn parse_vvc_vui(payload: &[u8]) -> Option<ColorSignal> {
+    // Emulation prevention is already undone.
+    let mut r = BitReader {
+        data: payload.to_vec(),
+        pos: 0,
+    };
+    r.skip(4)?; // progressive, interlaced, non-packed, non-projected
+    if r.flag()? {
+        // vui_aspect_ratio_info_present_flag
+        r.skip(1)?;
+        if r.bits(8)? == 255 {
+            r.skip(32)?; // vui_sar_width + vui_sar_height
+        }
+    }
+    if r.flag()? {
+        r.skip(1)?; // vui_overscan_appropriate_flag
+    }
+    if !r.flag()? {
+        // vui_colour_description_present_flag
+        return None;
+    }
+    let mut point = || r.bits(8).map(|v| v as u8);
+    let (primaries, transfer, matrix) = (point()?, point()?, point()?);
+    let full_range = r.flag()?;
+    Some(ColorSignal::from_code_points(
+        primaries, transfer, matrix, full_range,
+    ))
+}
+
+/// Id and SPS id of an H.266 PPS NAL unit (two header bytes included):
+/// `pps_pic_parameter_set_id` u(6), `pps_seq_parameter_set_id` u(4)
+/// (§7.3.2.5).
+pub fn vvc_pps_ids(nal: &[u8]) -> Option<(u32, u32)> {
+    let mut r = BitReader::slice_header(nal.get(2..)?);
+    Some((r.bits(6)?, r.bits(4)?))
+}
+
+/// Order-count-relevant fields of one H.266 coded picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VvcPictureInfo {
+    pub nal_unit_type: u8,
+    pub temporal_id: u32,
+    /// `ph_non_ref_pic_flag`.
+    pub non_reference: bool,
+    pub pic_order_cnt_lsb: u32,
+    /// `ph_poc_msb_cycle_val`, when present.
+    pub poc_msb_cycle: Option<u32>,
+    pub sps_id: u32,
+}
+
+impl VvcPictureInfo {
+    /// IRAP picture (IDR / CRA / reserved 11, §3).
+    fn is_irap(&self) -> bool {
+        matches!(self.nal_unit_type, 7..=9 | 11)
+    }
+}
+
+/// Read the start of a picture header (§7.3.2.8), up to the order count.
+/// `vcl` is the first slice of the picture, `header` the NAL unit its
+/// picture header is in: a `PH_NUT` one, or the slice itself.
+pub fn vvc_picture_info(
+    vcl: &[u8],
+    header: &[u8],
+    sps_by_id: &HashMap<u32, VvcSps>,
+    sps_of_pps: &HashMap<u32, u32>,
+) -> Option<VvcPictureInfo> {
+    let nal_unit_type = vcl.get(1)? >> 3;
+    let temporal_id = u32::from(vcl[1] & 7).checked_sub(1)?;
+    let mut r = BitReader::slice_header(header.get(2..)?);
+    if header[1] >> 3 < 12 && !r.flag()? {
+        return None; // sh_picture_header_in_slice_header_flag
+    }
+    let gdr_or_irap = r.flag()?;
+    let non_reference = r.flag()?;
+    let gdr = gdr_or_irap && r.flag()?;
+    if r.flag()? {
+        // ph_inter_slice_allowed_flag
+        r.skip(1)?; // ph_intra_slice_allowed_flag
+    }
+    let sps = sps_by_id.get(sps_of_pps.get(&r.ue()?)?)?;
+    let pic_order_cnt_lsb = r.bits(sps.log2_max_pic_order_cnt_lsb as usize)?;
+    if gdr {
+        r.ue()?; // ph_recovery_poc_cnt
+    }
+    r.skip(sps.num_extra_ph_bits as usize)?;
+    let poc_msb_cycle = match sps.poc_msb_cycle_len {
+        Some(len) if r.flag()? => Some(r.bits(len as usize)?),
+        _ => None,
+    };
+    Some(VvcPictureInfo {
+        nal_unit_type,
+        temporal_id,
+        non_reference,
+        pic_order_cnt_lsb,
+        poc_msb_cycle,
+        sps_id: sps.id,
+    })
+}
+
+/// §8.3.1 picture-order-count state across a coded layer video sequence.
+#[derive(Clone, Debug, Default)]
+pub struct VvcPocState {
+    prev_tid0_lsb: i64,
+    prev_tid0_msb: i64,
+    /// The next IRAP or GDR picture starts a new sequence
+    /// (`NoOutputBeforeRecoveryFlag` = 1): the first of the stream, or
+    /// after an end of sequence. An IDR picture always does.
+    pub sequence_start_pending: bool,
+    /// As for [`HevcPocState::skip_rasl`].
+    pub skip_rasl: bool,
+}
+
+impl VvcPocState {
+    pub fn new() -> Self {
+        Self {
+            sequence_start_pending: true,
+            ..Default::default()
+        }
+    }
+
+    /// `PicOrderCntVal` of the picture, updating the state. Returns the
+    /// count and whether the picture started a new sequence.
+    pub fn next(&mut self, sps: &VvcSps, p: &VvcPictureInfo) -> (i64, bool) {
+        const RADL: u8 = 2;
+        const RASL: u8 = 3;
+        const GDR: u8 = 10;
+        let max_lsb = 1i64 << sps.log2_max_pic_order_cnt_lsb;
+        let lsb = i64::from(p.pic_order_cnt_lsb);
+        let starts_sequence = matches!(p.nal_unit_type, 7 | 8)
+            || ((p.is_irap() || p.nal_unit_type == GDR) && self.sequence_start_pending);
+        let (prev_lsb, prev_msb) = (self.prev_tid0_lsb, self.prev_tid0_msb);
+        let msb = if let Some(cycle) = p.poc_msb_cycle {
+            i64::from(cycle) * max_lsb
+        } else if starts_sequence {
+            0
+        } else if lsb < prev_lsb && prev_lsb - lsb >= max_lsb / 2 {
+            prev_msb + max_lsb
+        } else if lsb > prev_lsb && lsb - prev_lsb > max_lsb / 2 {
+            prev_msb - max_lsb
+        } else {
+            prev_msb
+        };
+        if p.temporal_id == 0 && !p.non_reference && !matches!(p.nal_unit_type, RADL | RASL) {
+            self.prev_tid0_lsb = lsb;
+            self.prev_tid0_msb = msb;
+        }
+        if p.is_irap() {
+            self.skip_rasl = starts_sequence;
+        }
+        self.sequence_start_pending = false;
+        (msb + lsb, starts_sequence)
+    }
+}
+
 /// Planar label of a (chroma_format_idc, bit depth) pair.
 pub fn layout_label(chroma_format_idc: u32, bit_depth: u32) -> Option<PixelFormat> {
     use PixelFormat as P;
@@ -1161,6 +1390,82 @@ mod tests {
         assert_eq!(st.next(&sps, &pic(false, true, 2)), 4);
         // Non-reference picture between frames 2 and 3 (same frame_num 3): 6 - 1.
         assert_eq!(st.next(&sps, &pic(false, false, 3)), 3);
+    }
+
+    #[test]
+    fn vvc_picture_header_and_order_count() {
+        let sps = VvcSps {
+            id: 3,
+            chroma_format_idc: 1,
+            bit_depth: 10,
+            log2_max_pic_order_cnt_lsb: 4,
+            poc_msb_cycle_len: Some(2),
+            num_extra_ph_bits: 1,
+            max_num_reorder_pics: Some(2),
+            size: (64, 48),
+            color: ColorSignal::unspecified(),
+        };
+        let sm = HashMap::from([(3, sps.clone())]);
+        // PPS 5 refers to SPS 3.
+        let mut pps = vec![0, 16 << 3 | 1];
+        pps.extend(bits("000101 0011 0"));
+        assert_eq!(vvc_pps_ids(&pps), Some((5, 3)));
+        let pm = HashMap::from([(5, 3)]);
+        // `structure` is picture_header_structure( ) up to the count, in
+        // a PH unit or behind the flag of a slice header.
+        let picture = |t: u8, tid: u8, structure: &str, in_slice: bool| {
+            let mut slice = vec![0, t << 3 | (tid + 1)];
+            let mut ph = vec![0, 19 << 3 | (tid + 1)];
+            ph.extend(bits(structure));
+            slice.extend(bits(&if in_slice {
+                "1".to_owned() + structure
+            } else {
+                "0".to_owned()
+            }));
+            let header = if in_slice { &slice } else { &ph };
+            vvc_picture_info(&slice, header, &sm, &pm)
+        };
+        let idr = "1 0 0 0".to_owned() + &ue(5) + "0000" + "0" + "0";
+        let inter = |non_ref: u8, lsb: u32, cycle: &str| {
+            format!("0 {non_ref} 1 1 {}{lsb:04b}0{cycle}", ue(5))
+        };
+        let mut st = VvcPocState::new();
+        for in_slice in [false, true] {
+            let mut run = |t, tid, structure: &str| {
+                let info = picture(t, tid, structure, in_slice).expect("header");
+                assert_eq!(info.sps_id, 3);
+                st.next(&sps, &info)
+            };
+            assert_eq!(run(8, 0, &idr), (0, true));
+            assert_eq!(run(0, 0, &inter(0, 7, "0")), (7, false));
+            // No anchor for later counts: non-reference, or a higher sublayer.
+            assert_eq!(run(0, 0, &inter(1, 15, "0")), (15, false));
+            assert_eq!(run(0, 1, &inter(0, 15, "0")), (15, false));
+            assert_eq!(run(0, 0, &inter(0, 14, "0")), (14, false));
+            assert_eq!(run(0, 0, &inter(0, 2, "0")), (18, false)); // wrap
+            assert_eq!(run(0, 0, &inter(0, 2, "1 11")), (50, false)); // stated
+        }
+        // A CRA in the middle of play keeps the count and its RASL
+        // pictures; after an end of sequence it does neither.
+        let cra = picture(9, 0, &idr, false).unwrap();
+        assert_eq!(st.next(&sps, &cra), (48, false));
+        assert!(!st.skip_rasl);
+        st.sequence_start_pending = true;
+        assert_eq!(st.next(&sps, &cra), (0, true));
+        assert!(st.skip_rasl);
+        // A slice that is not the start of its picture has no header.
+        assert!(picture(0, 0, "", true).is_none());
+    }
+
+    #[test]
+    fn vvc_colour_description() {
+        // No aspect ratio, overscan info, BT.2020 PQ, full range.
+        let payload = bits("1 0 0 0 0 1 1 1 00001001 00010000 00001001 1 0");
+        assert_eq!(
+            parse_vvc_vui(&payload),
+            Some(ColorSignal::from_code_points(9, 16, 9, true))
+        );
+        assert_eq!(parse_vvc_vui(&bits("1 0 0 0 0 0 0 0")), None);
     }
 
     #[test]
