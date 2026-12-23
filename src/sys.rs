@@ -63,6 +63,8 @@ pub struct CMTime {
 /// whose flags word has bit 0 clear is invalid regardless of its
 /// value/timescale fields.
 pub const K_CM_TIME_FLAGS_VALID: u32 = 1 << 0;
+/// `kCMTimeFlags_HasBeenRounded`.
+pub const K_CM_TIME_FLAGS_ROUNDED: u32 = 1 << 1;
 
 impl CMTime {
     pub fn make(value: i64, timescale: i32) -> Self {
@@ -97,6 +99,16 @@ impl CMTime {
     /// (`kCMTimeFlags_Valid` set).
     pub fn is_valid(&self) -> bool {
         self.flags & K_CM_TIME_FLAGS_VALID != 0
+    }
+
+    /// The time in ticks of `1 / timescale` s, `None` when it is not a
+    /// number (invalid, indefinite) or does not fit.
+    pub fn ticks(&self, timescale: i32) -> Option<i64> {
+        if self.flags & !K_CM_TIME_FLAGS_ROUNDED != K_CM_TIME_FLAGS_VALID || self.timescale <= 0 {
+            return None;
+        }
+        let ticks = i128::from(self.value) * i128::from(timescale) / i128::from(self.timescale);
+        ticks.try_into().ok()
     }
 }
 
@@ -291,6 +303,11 @@ pub type FnCMSampleBufferCreateReady = unsafe extern "C" fn(
 
 pub type FnCMSampleBufferGetDataBuffer =
     unsafe extern "C" fn(sample_buffer: CMSampleBufferRef) -> CMBlockBufferRef;
+
+/// `CMSampleBufferGetPresentationTimeStamp` /
+/// `CMSampleBufferGetDecodeTimeStamp`.
+pub type FnCMSampleBufferGetTimeStamp =
+    unsafe extern "C" fn(sample_buffer: CMSampleBufferRef) -> CMTime;
 
 pub type FnCMBlockBufferCopyDataBytes = unsafe extern "C" fn(
     the_source_buffer: CMBlockBufferRef,
@@ -528,6 +545,8 @@ pub struct Vtable {
     // CM
     pub cm_sample_create_ready: FnCMSampleBufferCreateReady,
     pub cm_sample_get_data_buffer: FnCMSampleBufferGetDataBuffer,
+    pub cm_sample_get_pts: FnCMSampleBufferGetTimeStamp,
+    pub cm_sample_get_dts: FnCMSampleBufferGetTimeStamp,
     pub cm_block_copy_data: FnCMBlockBufferCopyDataBytes,
     pub cm_sample_get_image_buffer: FnCMSampleBufferGetImageBuffer,
     pub cm_block_create_with_mem: FnCMBlockBufferCreateWithMemoryBlock,
@@ -730,6 +749,16 @@ fn load_vtable() -> Result<Vtable, String> {
             cm,
             "CMSampleBufferGetDataBuffer",
             FnCMSampleBufferGetDataBuffer
+        ),
+        cm_sample_get_pts: sym!(
+            cm,
+            "CMSampleBufferGetPresentationTimeStamp",
+            FnCMSampleBufferGetTimeStamp
+        ),
+        cm_sample_get_dts: sym!(
+            cm,
+            "CMSampleBufferGetDecodeTimeStamp",
+            FnCMSampleBufferGetTimeStamp
         ),
         cm_block_copy_data: sym!(
             cm,
@@ -1291,6 +1320,17 @@ mod tests {
         assert_eq!(inv.epoch, 0);
 
         assert!(CMTime::zero().is_valid());
+
+        assert_eq!(t.ticks(1_000_000), Some(42));
+        assert_eq!(CMTime::make(-3, 25).ticks(1_000_000), Some(-120_000));
+        assert_eq!(CMTime::make(i64::MAX, 1).ticks(1_000_000), None);
+        assert_eq!(inv.ticks(1_000_000), None);
+        // kCMTimeFlags_Indefinite: valid, but not a number.
+        let indefinite = CMTime {
+            flags: K_CM_TIME_FLAGS_VALID | 1 << 4,
+            ..t
+        };
+        assert_eq!(indefinite.ticks(1_000_000), None);
     }
 
     /// The default sample-timing template carries an *invalid* decode

@@ -34,13 +34,14 @@ use std::sync::{Arc, Mutex};
 use oxideav_bitstream::vp9::Vp9UncompressedHeader;
 use oxideav_core::{
     CodecId, CodecParameters, ColorRange, ColorSignal, Decoder, Encoder, Error, Frame, Packet,
-    PixelFormat, Result, TimeBase, VideoFrame,
+    PixelFormat, Result, VideoFrame,
 };
 
 use crate::encoder::{
-    HardwareMode, build_hw_spec_dict, frame_duration_us, i420_to_nv12_pixel_buffer,
-    parse_constant_bit_rate, parse_data_rate_limits, parse_hardware_mode, parse_keyframe_interval,
-    parse_keyframe_interval_duration, resolve_expected_frame_rate, vt_error,
+    Encoded, HardwareMode, TICKS_PER_SECOND, build_hw_spec_dict, frame_duration_us, frame_time,
+    i420_to_nv12_pixel_buffer, parse_constant_bit_rate, parse_data_rate_limits,
+    parse_hardware_mode, parse_keyframe_interval, parse_keyframe_interval_duration,
+    resolve_expected_frame_rate, vt_error,
 };
 use crate::nalparse::layout_label;
 use crate::pixbuf;
@@ -2540,7 +2541,7 @@ fn native_label_for_codec(codec_type: u32) -> PixelFormat {
 // ─────────────────────────── Callback state (encode) ─────────────────────────
 
 struct EncCallbackState {
-    packets: VecDeque<Vec<u8>>,
+    packets: VecDeque<Encoded>,
     error: Option<String>,
 }
 
@@ -2603,8 +2604,10 @@ unsafe extern "C" fn enc_callback(
         ));
         return;
     }
-    // No NAL conversion — JPEG/ProRes are already self-contained frames.
-    guard.packets.push_back(data);
+    // No NAL conversion — JPEG/ProRes are already self-contained frames,
+    // every one a sync sample.
+    let encoded = unsafe { Encoded::new(vt, sample_buffer, data, true) };
+    guard.packets.push_back(encoded);
 }
 
 // ─────────────────────────── Encoder ─────────────────────────────────────────
@@ -2892,17 +2895,19 @@ impl Encoder for BlobEncoder {
             _ => return Err(Error::invalid("expected Video frame")),
         };
 
-        let pts = vf.pts.unwrap_or(self.pts_counter);
+        let pts = vf
+            .pts
+            .unwrap_or_else(|| frame_time(self.pts_counter, self.frame_duration_us));
         self.pts_counter += 1;
 
         let vt = sys::vtable().map_err(|e| Error::unsupported(format!("videotoolbox: {e}")))?;
         let pixel_buf = self.frame_to_pixel_buffer(vt, vf)?;
 
-        let pts_time = CMTime::make(pts, 1_000_000);
+        let pts_time = CMTime::make(pts, TICKS_PER_SECOND);
         // Frame duration from the caller's cadence; nominal 1/30 s when
         // no frame rate is known.
         let dur_time = match self.frame_duration_us {
-            Some(us) => CMTime::make(us, 1_000_000),
+            Some(us) => CMTime::make(us, TICKS_PER_SECOND),
             None => CMTime::make(1, 30),
         };
 
@@ -2938,18 +2943,9 @@ impl Encoder for BlobEncoder {
         if let Some(e) = guard.error.take() {
             return Err(Error::other(e));
         }
-        while let Some(data) = guard.packets.pop_front() {
-            // MJPEG and ProRes (the only codecs behind BlobEncoder) are
-            // intra-only: every access unit is a sync sample, so every
-            // packet is a keyframe and DTS mirrors PTS.
-            let mut pkt = Packet::new(0, TimeBase::new(1, 1_000_000), data)
-                .with_pts(pts)
-                .with_dts(pts)
-                .with_keyframe(true);
-            if let Some(dur) = self.frame_duration_us {
-                pkt = pkt.with_duration(dur);
-            }
-            self.output_queue.push_back(pkt);
+        while let Some(encoded) = guard.packets.pop_front() {
+            self.output_queue
+                .push_back(encoded.into_packet(self.frame_duration_us));
         }
         Ok(())
     }
@@ -2977,12 +2973,9 @@ impl Encoder for BlobEncoder {
             .state
             .lock()
             .map_err(|_| Error::other("lock poisoned"))?;
-        while let Some(data) = guard.packets.pop_front() {
-            let mut pkt = Packet::new(0, TimeBase::new(1, 1_000_000), data).with_keyframe(true);
-            if let Some(dur) = self.frame_duration_us {
-                pkt = pkt.with_duration(dur);
-            }
-            self.output_queue.push_back(pkt);
+        while let Some(encoded) = guard.packets.pop_front() {
+            self.output_queue
+                .push_back(encoded.into_packet(self.frame_duration_us));
         }
         Ok(())
     }

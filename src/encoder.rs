@@ -236,6 +236,16 @@ pub(crate) fn frame_duration_us(params: &CodecParameters) -> Option<i64> {
     }
 }
 
+/// Time of the `index`th frame of a source that states none, in µs: at
+/// the caller's cadence, or at the nominal 30 frames a second. The rate
+/// control works from these times.
+pub(crate) fn frame_time(index: i64, duration_us: Option<i64>) -> i64 {
+    match duration_us {
+        Some(us) => index.saturating_mul(us),
+        None => index.saturating_mul(i64::from(TICKS_PER_SECOND)) / 30,
+    }
+}
+
 /// One hard-cap segment of `kVTCompressionPropertyKey_DataRateLimits`.
 /// Per `VideoToolbox/VTCompressionProperties.h`, "each hard limit is
 /// described by a data size in bytes and a duration in seconds, and
@@ -561,11 +571,58 @@ const K_CV_PIXEL_FORMAT_NV12: u32 = 0x34323076;
 
 // ─────────────────────────── Callback state ───────────────────────────────────
 
+/// One encoded access unit as the callback files it.
+pub(crate) struct Encoded {
+    pub data: Vec<u8>,
+    /// From the NAL-type scan in `extract_annex_b` (IDR for H.264;
+    /// IDR_W_RADL / IDR_N_LP / CRA for HEVC); always set for the
+    /// intra-only codecs.
+    pub keyframe: bool,
+    /// Timestamps of the sample buffer, in µs.
+    pub pts: Option<i64>,
+    pub dts: Option<i64>,
+}
+
+impl Encoded {
+    /// `data` with the timestamps of the sample buffer it came in. The
+    /// decode time is only there when it differs from the presentation
+    /// time.
+    ///
+    /// # Safety
+    /// `sample_buffer` must be a valid `CMSampleBuffer`.
+    pub unsafe fn new(
+        vt: &sys::Vtable,
+        sample_buffer: sys::CMSampleBufferRef,
+        data: Vec<u8>,
+        keyframe: bool,
+    ) -> Self {
+        let pts = unsafe { (vt.cm_sample_get_pts)(sample_buffer) }.ticks(TICKS_PER_SECOND);
+        let dts = unsafe { (vt.cm_sample_get_dts)(sample_buffer) }.ticks(TICKS_PER_SECOND);
+        Encoded {
+            data,
+            keyframe,
+            pts,
+            dts: dts.or(pts),
+        }
+    }
+
+    pub fn into_packet(self, duration: Option<i64>) -> Packet {
+        let time_base = TimeBase::new(1, i64::from(TICKS_PER_SECOND));
+        let mut packet = Packet::new(0, time_base, self.data).with_keyframe(self.keyframe);
+        packet.pts = self.pts;
+        packet.dts = self.dts;
+        packet.duration = duration;
+        packet
+    }
+}
+
+/// Time base of the output packets, and timescale of the CMTimes given
+/// to VideoToolbox.
+pub(crate) const TICKS_PER_SECOND: i32 = 1_000_000;
+
 struct EncCallbackState {
-    /// `(annex_b_data, is_keyframe)` per encoded access unit. The
-    /// keyframe bit comes from the NAL-type scan in `extract_annex_b`
-    /// (IDR for H.264; IDR_W_RADL / IDR_N_LP / CRA for HEVC).
-    packets: VecDeque<(Vec<u8>, bool)>,
+    /// Encoded access units, in decode order.
+    packets: VecDeque<Encoded>,
     error: Option<String>,
     is_hevc: bool,
 }
@@ -797,7 +854,10 @@ unsafe extern "C" fn comp_callback(
 
     let is_hevc = guard.is_hevc;
     match unsafe { extract_annex_b(vt, sample_buffer, is_hevc) } {
-        Ok(entry) => guard.packets.push_back(entry),
+        Ok((data, keyframe)) => {
+            let encoded = unsafe { Encoded::new(vt, sample_buffer, data, keyframe) };
+            guard.packets.push_back(encoded);
+        }
         Err(e) => guard.error = Some(e.to_string()),
     }
 }
@@ -1304,19 +1364,21 @@ impl oxideav_core::Encoder for VtEncoder {
             _ => return Err(Error::invalid("expected Video frame")),
         };
 
-        let pts = vf.pts.unwrap_or(self.pts_counter);
+        let pts = vf
+            .pts
+            .unwrap_or_else(|| frame_time(self.pts_counter, self.frame_duration_us));
         self.pts_counter += 1;
 
         let vt = sys::vtable().map_err(|e| Error::unsupported(format!("videotoolbox: {e}")))?;
 
         let pixel_buf = self.frame_to_pixel_buffer(vt, vf)?;
 
-        let pts_time = CMTime::make(pts, 1_000_000);
+        let pts_time = CMTime::make(pts, TICKS_PER_SECOND);
         // Frame duration from the caller's cadence; nominal 1/30 s when
         // no frame rate is known (the value is a rate-control hint, not
         // part of the bitstream).
         let dur_time = match self.frame_duration_us {
-            Some(us) => CMTime::make(us, 1_000_000),
+            Some(us) => CMTime::make(us, TICKS_PER_SECOND),
             None => CMTime::make(1, 30),
         };
 
@@ -1349,9 +1411,9 @@ impl oxideav_core::Encoder for VtEncoder {
             ));
         }
 
-        // Drain newly produced packets. Frame reordering is disabled at
-        // session-create time, so decode order equals presentation order
-        // and DTS mirrors PTS.
+        // Drain newly produced packets, each labelled with the times of
+        // its own sample: whether the encoder reorders or skips frames is
+        // its decision in the end.
         let mut guard = self
             .state
             .lock()
@@ -1359,15 +1421,9 @@ impl oxideav_core::Encoder for VtEncoder {
         if let Some(e) = guard.error.take() {
             return Err(Error::other(e));
         }
-        while let Some((data, keyframe)) = guard.packets.pop_front() {
-            let mut pkt = Packet::new(0, TimeBase::new(1, 1_000_000), data)
-                .with_pts(pts)
-                .with_dts(pts)
-                .with_keyframe(keyframe);
-            if let Some(dur) = self.frame_duration_us {
-                pkt = pkt.with_duration(dur);
-            }
-            self.output_queue.push_back(pkt);
+        while let Some(encoded) = guard.packets.pop_front() {
+            self.output_queue
+                .push_back(encoded.into_packet(self.frame_duration_us));
         }
 
         Ok(())
@@ -1396,12 +1452,9 @@ impl oxideav_core::Encoder for VtEncoder {
             .state
             .lock()
             .map_err(|_| Error::other("lock poisoned"))?;
-        while let Some((data, keyframe)) = guard.packets.pop_front() {
-            let mut pkt = Packet::new(0, TimeBase::new(1, 1_000_000), data).with_keyframe(keyframe);
-            if let Some(dur) = self.frame_duration_us {
-                pkt = pkt.with_duration(dur);
-            }
-            self.output_queue.push_back(pkt);
+        while let Some(encoded) = guard.packets.pop_front() {
+            self.output_queue
+                .push_back(encoded.into_packet(self.frame_duration_us));
         }
         Ok(())
     }
@@ -1425,6 +1478,15 @@ mod tests {
         parse_keyframe_interval_duration, resolve_expected_frame_rate,
     };
     use oxideav_core::{CodecId, CodecParameters, Rational};
+
+    /// Frames without a time follow the cadence, in the µs the output
+    /// packets count.
+    #[test]
+    fn untimed_frames_follow_the_cadence() {
+        use super::frame_time;
+        assert_eq!(frame_time(3, Some(40_000)), 120_000);
+        assert_eq!(frame_time(3, None), 100_000);
+    }
 
     /// `parse_hardware_mode` maps the documented aliases onto the three
     /// session-specification policies and rejects unknown input.
