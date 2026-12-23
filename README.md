@@ -42,6 +42,12 @@ the `send_packet` / `send_frame` that caused them, at `flush`, or from
 not latch the session into a permanent error state, and a single still
 VideoToolbox cannot decode is an error rather than zero frames.
 
+A session the system takes away (`kVTInvalidSessionErr`,
+`kVTVideoDecoderMalfunctionErr`, `kVTVideoDecoderRemovedErr`,
+`kVTSessionMalfunctionErr` — sleep, a decoder service restart) is
+replaced. Decoding resumes at the next picture that can start a stream,
+silently when that is the picture that failed, otherwise after one error.
+
 ## Timestamps & packet metadata
 
 * **Decoded frames carry their PTS.** Each submitted access unit rides
@@ -177,6 +183,11 @@ therefore claims 4:2:0 and single-component scans only (`YuvJ420P` /
 1×1) and returns `Unsupported` for everything else, which the pure-Rust
 decoder decodes exactly.
 
+The frames hold the sample values as coded: a full-range stream is
+requested in the full-range flavour of the pixel format (`420f`, `xf20`,
+…). `output_params().color_signal` reports the range and H.273 code points
+the stream signals (H.264 / HEVC VUI, VP9 and AV1 headers).
+
 ### Output description and mid-stream shape changes
 
 Every decoder implements the core output-description contract:
@@ -204,8 +215,8 @@ A shape change re-creates the session where VideoToolbox needs it:
 | H.264 / HEVC | new SPS (any parameter-set change) | size, chroma format × bit depth (e.g. HEVC Main → Main 10) |
 | JPEG | SOF of each image | size; `YuvJ420P` ⇄ `Gray8` when undeclared |
 | MPEG-2 | sequence header (+ sequence extension) | size |
-| AV1 | new sequence header OBU (`av1C` rebuilt) | size |
-| VP9 | key-frame uncompressed header | size (not measurable on hosts without a VP9 decoder) |
+| AV1 | new sequence header OBU (`av1C` rebuilt) | size, bit depth, range |
+| VP9 | key-frame uncompressed header (`vpcC` rebuilt) | size, bit depth, range |
 | MPEG-4 Part 2 / VVC | new VOL / parameter sets (`esds` / `vvcC` rebuilt) | record only — the session keeps the container size |
 | ProRes | — | none |
 
@@ -227,16 +238,24 @@ depth is exceeded (H.264 VUI `max_num_reorder_frames`, else the level's
 decode timeline (`dts < pts` seen) proves them due, at a new coded video
 sequence, and in full at `flush`. Known limit: a
 `memory_management_control_operation` equal to 5 is not detected (the
-order-count history resets at IDR pictures only). The intra-only and
-container-framed codecs (JPEG, ProRes, MPEG-2 / MPEG-4 Part 2 as framed
-here, VP9, AV1) are delivered as decoded.
+order-count history resets at IDR pictures only). RASL pictures
+of the CRA picture decoding starts at are passed over (H.265 §8.3.3).
+
+MPEG-2 reference pictures wait for the next reference picture, so
+B-pictures come out ahead of it.
+
+JPEG, ProRes, VP9, AV1 and MPEG-4 Part 2, whose B-VOPs the system decoder
+does not take, are delivered as decoded; so is VVC, whose pictures are
+therefore still in decode order when the stream reorders them.
 
 ### Decoder framing details
 
 H.264 / HEVC accept both framings: the `avcC` / `hvcC` configuration
 record (or Annex-B parameter sets) in `CodecParameters::extradata`
-builds the session at construction, in-band parameter sets re-create it
-when they change, and each packet is read as length-prefixed (the
+builds the session at construction. In-band parameter sets are filed by
+id next to the others; when they change, the session is offered the new
+description and re-created only if it does not accept it. HEVC layers
+above the base one are left out. Each packet is read as length-prefixed (the
 record's `lengthSizeMinusOne + 1`, 4 without a record) or Annex B —
 a length prefix that spells a start code (`00 00 01 xx`) is resolved by
 the record's length size. Packets holding several coded pictures are
@@ -269,8 +288,9 @@ For decoders whose VT path requires the configuration record
 out-of-band, the bridge harvests the leading non-VCL configuration
 prefix from the first packet and supplies it through
 `kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms`: an
-ISO/IEC 14496-1 ESDS blob keyed `"esds"` for MPEG-4 Part 2, an
-`av1C` record for AV1, and a `vvcC` record for VVC. The public `blob`
+ISO/IEC 14496-1 ESDS blob keyed `"esds"` for MPEG-4 Part 2, a `vpcC`
+record for VP9, an `av1C` record for AV1, and a `vvcC` record for VVC.
+The public `blob`
 module exposes the NAL / OBU walkers and config-record builders these
 paths use.
 
