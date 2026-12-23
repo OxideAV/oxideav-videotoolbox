@@ -2787,7 +2787,7 @@ pub fn make_vp9_decoder(params: &CodecParameters) -> Result<Box<dyn Decoder>> {
 /// Visual Object / VO / VOL / GOV headers to the first VOP so the embedded
 /// VOL travels with it.
 ///
-/// Codec id: `CodecId::new("mpeg4")` (matching the workspace's MPEG-4
+/// Codec id: `CodecId::new("mpeg4video")` (matching the workspace's MPEG-4
 /// Part 2 software codec). Note this is **not** H.264 — H.264 is MPEG-4
 /// Part 10 and uses `kCMVideoCodecType_H264` (`'avc1'`).
 ///
@@ -2818,7 +2818,7 @@ pub fn make_vp9_decoder(params: &CodecParameters) -> Result<Box<dyn Decoder>> {
 /// where session creation still fails.
 pub fn make_mpeg4_part_two_decoder(params: &CodecParameters) -> Result<Box<dyn Decoder>> {
     BlobDecoder::make_with_framer(
-        "mpeg4",
+        "mpeg4video",
         K_CM_VIDEO_CODEC_TYPE_MPEG4_VIDEO,
         FrameSplit::Mpeg4PartTwoEs,
         params,

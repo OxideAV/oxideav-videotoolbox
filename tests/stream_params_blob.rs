@@ -312,7 +312,7 @@ fn mpeg4_part2_size_switch_refused_without_vol_size() {
         "mpeg4",
         &["-pix_fmt", "yuv420p", "-bf", "0", "-g", "3"],
         "m4v",
-        "mpeg4",
+        "mpeg4video",
         blob::make_mpeg4_part_two_decoder,
         PixelFormat::Yuv420P,
         AtSwitch::Refuse,

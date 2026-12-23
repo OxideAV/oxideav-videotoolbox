@@ -193,7 +193,7 @@ impl NalCodec {
     fn id(self) -> &'static str {
         match self {
             NalCodec::H264 => "h264",
-            NalCodec::Hevc => "hevc",
+            NalCodec::Hevc => "h265",
         }
     }
 
@@ -883,7 +883,7 @@ impl NalVtDecoder {
         }
         let mut dec = NalVtDecoder {
             codec,
-            codec_id: CodecId::new(codec.id()),
+            codec_id: params.codec_id.clone(),
             session: std::ptr::null_mut(),
             fmt_desc: std::ptr::null_mut(),
             state: CallbackState::new(),
@@ -905,7 +905,7 @@ impl NalVtDecoder {
             output_queue: VecDeque::new(),
             flushed: false,
             hw_mode: params.options.get("hardware").and_then(parse_hardware_mode),
-            shape: ShapeTracker::new(CodecId::new(codec.id())),
+            shape: ShapeTracker::new(params.codec_id.clone()),
         };
         if let Some(ps) = ParamSets::from_extradata(codec, &params.extradata) {
             for (slot, set) in ps.sets.iter().enumerate() {
