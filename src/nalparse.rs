@@ -24,7 +24,7 @@
 
 use std::collections::HashMap;
 
-use oxideav_core::PixelFormat;
+use oxideav_core::{ColorSignal, PixelFormat};
 
 /// Exp-Golomb bit reader over an RBSP (emulation-prevention bytes removed).
 pub struct BitReader {
@@ -121,6 +121,8 @@ pub struct H264Sps {
     pub frame_mbs_only: bool,
     /// VUI `max_num_reorder_frames` when `bitstream_restriction_flag`.
     pub max_num_reorder_frames: Option<u32>,
+    /// VUI `video_signal_type`; unspecified when absent.
+    pub color: ColorSignal,
 }
 
 impl H264Sps {
@@ -189,11 +191,12 @@ impl H264Sps {
                 r.ue()?;
             }
         }
+        let mut color = ColorSignal::unspecified();
         let mut max_num_reorder_frames = None;
         if r.flag()? {
             // vui_parameters_present_flag — walked only as far as needed;
             // a truncated VUI just leaves the depth unknown.
-            max_num_reorder_frames = parse_vui_reorder(&mut r);
+            max_num_reorder_frames = parse_vui(&mut r, &mut color);
         }
         Some(H264Sps {
             id,
@@ -214,6 +217,7 @@ impl H264Sps {
             frame_height_in_mbs: pic_height_in_map_units * if frame_mbs_only { 1 } else { 2 },
             frame_mbs_only,
             max_num_reorder_frames,
+            color,
         })
     }
 
@@ -254,8 +258,9 @@ fn skip_scaling_list(r: &mut BitReader, size: usize) -> Option<()> {
     Some(())
 }
 
-/// Annex E `vui_parameters( )` as far as `max_num_reorder_frames`.
-fn parse_vui_reorder(r: &mut BitReader) -> Option<u32> {
+/// Annex E `vui_parameters( )` as far as `max_num_reorder_frames`,
+/// filing the `video_signal_type` on the way.
+fn parse_vui(r: &mut BitReader, color: &mut ColorSignal) -> Option<u32> {
     if r.flag()? {
         // aspect_ratio_info_present_flag
         if r.bits(8)? == 255 {
@@ -267,10 +272,17 @@ fn parse_vui_reorder(r: &mut BitReader) -> Option<u32> {
     }
     if r.flag()? {
         // video_signal_type_present_flag
-        r.skip(4)?; // video_format + video_full_range_flag
+        r.skip(3)?; // video_format
+        let full_range = r.flag()?;
+        let mut points = [2; 3];
         if r.flag()? {
-            r.skip(24)?; // colour description
+            // colour_description_present_flag
+            for p in &mut points {
+                *p = r.bits(8)? as u8;
+            }
         }
+        let [primaries, transfer, matrix] = points;
+        *color = ColorSignal::from_code_points(primaries, transfer, matrix, full_range);
     }
     if r.flag()? {
         // chroma_loc_info_present_flag

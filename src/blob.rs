@@ -33,8 +33,8 @@ use std::sync::{Arc, Mutex};
 
 use oxideav_bitstream::vp9::Vp9UncompressedHeader;
 use oxideav_core::{
-    CodecId, CodecParameters, Decoder, Encoder, Error, Frame, Packet, PixelFormat, Result,
-    TimeBase, VideoFrame,
+    CodecId, CodecParameters, ColorRange, ColorSignal, Decoder, Encoder, Error, Frame, Packet,
+    PixelFormat, Result, TimeBase, VideoFrame,
 };
 
 use crate::encoder::{
@@ -1399,8 +1399,10 @@ pub fn split_vvc_access_units(buf: &[u8]) -> Vec<&[u8]> {
 struct CodedConfig {
     size: (usize, usize),
     atom: Option<(&'static str, Vec<u8>)>,
-    /// Sample layout, for the codecs whose header states it.
+    /// Sample layout and colour signal, for the codecs whose header
+    /// states them.
     layout: Option<PixelFormat>,
+    color: ColorSignal,
 }
 
 impl CodedConfig {
@@ -1409,6 +1411,7 @@ impl CodedConfig {
             size,
             atom: None,
             layout: None,
+            color: ColorSignal::unspecified(),
         }
     }
 }
@@ -1565,6 +1568,8 @@ pub struct BlobDecoder {
     /// JPEG is full range by definition (T.871); the 8-bit bi-planar
     /// request families have distinct full-range codes.
     full_range: bool,
+    /// Colour signal of the live configuration's header.
+    color: ColorSignal,
     /// `target` is the container's declaration (never re-negotiated).
     declared: bool,
     /// The first JPEG's SOF has been vetted (see `send_packet`).
@@ -1627,7 +1632,12 @@ impl BlobDecoder {
             None => None,
         };
         let mut shape = ShapeTracker::new(CodecId::new(codec_id));
-        shape.predict(Some(width as u32), Some(height as u32), target);
+        shape.predict(
+            Some(width as u32),
+            Some(height as u32),
+            target,
+            ColorSignal::unspecified(),
+        );
         Ok(Box::new(BlobDecoder {
             codec_id: CodecId::new(codec_id),
             codec_type,
@@ -1638,6 +1648,7 @@ impl BlobDecoder {
             target,
             request,
             full_range,
+            color: ColorSignal::unspecified(),
             declared: params.pixel_format.is_some(),
             jpeg_seen: false,
             session: std::ptr::null_mut(),
@@ -1886,6 +1897,12 @@ impl BlobDecoder {
                         size: (h.frame_width as usize, h.frame_height as usize),
                         atom: Some(("vpcC", build_vpcc_record(&h))),
                         layout: chroma_layout(h.subsampling_x, h.subsampling_y, h.bit_depth),
+                        color: ColorSignal::from_code_points(
+                            2,
+                            2,
+                            vp9_matrix(h.color_space),
+                            h.color_range,
+                        ),
                     }
                 }
                 _ => return None,
@@ -1899,7 +1916,9 @@ impl BlobDecoder {
                 {
                     Some(s) => {
                         let c = &s.color_config;
+                        let (cp, tc, mc) = c.color_description.unwrap_or((2, 2, 2));
                         CodedConfig {
+                            color: ColorSignal::from_code_points(cp, tc, mc, c.color_range),
                             size: (s.max_frame_width() as usize, s.max_frame_height() as usize),
                             atom,
                             // VT delivers monochrome streams as 4:2:0.
@@ -1911,9 +1930,8 @@ impl BlobDecoder {
                         }
                     }
                     None => CodedConfig {
-                        size: current,
                         atom,
-                        layout: None,
+                        ..CodedConfig::sized(current)
                     },
                 }
             }
@@ -1968,10 +1986,16 @@ impl BlobDecoder {
         if next.atom.is_some() {
             self.extradata = next.atom;
         }
+        self.color = next.color;
         // A header that states its own layout decides the label, unless
-        // the container declared one.
-        if let Some(label) = next.layout.filter(|_| !self.declared) {
-            let request = pixbuf::request_for_label(label, self.full_range).ok_or_else(|| {
+        // the container declared one. The range picks the flavour of the
+        // pixel format either way, so samples come out as coded.
+        if let Some(label) = next
+            .layout
+            .and(self.target.filter(|_| self.declared).or(next.layout))
+        {
+            let full_range = self.full_range || self.color.range == ColorRange::Full;
+            let request = pixbuf::request_for_label(label, full_range).ok_or_else(|| {
                 Error::unsupported(format!(
                     "videotoolbox: cannot deliver {} frames as {label:?}",
                     self.codec_id
@@ -1984,6 +2008,7 @@ impl BlobDecoder {
             Some(self.width as u32),
             Some(self.height as u32),
             self.target,
+            self.color,
         );
         Ok(())
     }
@@ -2005,6 +2030,7 @@ impl BlobDecoder {
                         width,
                         height,
                         pixel_format: target,
+                        color: self.color,
                     },
                 )),
                 None => {
@@ -2113,6 +2139,7 @@ impl Decoder for BlobDecoder {
                         Some(self.width as u32),
                         Some(self.height as u32),
                         Some(label),
+                        self.color,
                     );
                 }
             }

@@ -51,7 +51,8 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
 use oxideav_core::{
-    CodecId, CodecParameters, Decoder, Error, Frame, Packet, PixelFormat, Result, VideoFrame,
+    CodecId, CodecParameters, ColorRange, ColorSignal, Decoder, Error, Frame, Packet, PixelFormat,
+    Result, VideoFrame,
 };
 
 use crate::encoder::{HardwareMode, build_hw_spec_dict, parse_hardware_mode, vt_error};
@@ -793,6 +794,31 @@ impl OrderState {
     }
 }
 
+/// Colour signal an SPS NAL unit (header included) states in its VUI
+/// (H.264 §E.2.1, H.265 §E.3.1); unspecified when it has none.
+fn sps_color(codec: NalCodec, nal: &[u8]) -> ColorSignal {
+    match codec {
+        NalCodec::H264 => H264Sps::parse(nal).map(|s| s.color),
+        NalCodec::Hevc => oxideav_bitstream::hevc::parse_sps_nal(nal)
+            .ok()
+            .and_then(|s| s.vui)
+            .filter(|v| v.video_signal_type_present_flag)
+            .map(|v| {
+                let (p, t, m) = if v.colour_description_present_flag {
+                    (
+                        v.colour_primaries,
+                        v.transfer_characteristics,
+                        v.matrix_coeffs,
+                    )
+                } else {
+                    (2, 2, 2)
+                };
+                ColorSignal::from_code_points(p, t, m, v.video_full_range_flag)
+            }),
+    }
+    .unwrap_or_default()
+}
+
 /// Output picture size an SPS NAL unit (header included) describes:
 /// the coded size minus the H.264 frame-cropping rectangle
 /// (§7.4.2.1.1, eq. 7-19 … 7-22) or the H.265 conformance window
@@ -836,6 +862,10 @@ pub struct NalVtDecoder {
     first_layout: Option<Option<PixelFormat>>,
     /// SPS layout `target` was negotiated for.
     target_layout: Option<PixelFormat>,
+    /// Colour signal of the active SPS. Its range picks between the
+    /// video- and full-range flavours of the requested pixel format, so
+    /// the samples come out as coded, not rescaled.
+    color: ColorSignal,
     /// `kCVPixelFormatType_*` requested for `target`.
     request: Option<u32>,
     /// Order-count bookkeeping.
@@ -893,6 +923,7 @@ impl NalVtDecoder {
             declared,
             first_layout: None,
             target_layout: None,
+            color: ColorSignal::unspecified(),
             request: None,
             order: OrderState::new(codec),
             pending: HashMap::new(),
@@ -924,12 +955,17 @@ impl NalVtDecoder {
     /// Negotiate the output label: the container's declaration (while the
     /// stream keeps the layout it started with), else the layout the
     /// active SPS describes, else 8-bit 4:2:0. Re-negotiated only when
-    /// the SPS layout changes.
+    /// the SPS changes its layout or range.
     fn negotiate_target(&mut self) -> Result<()> {
-        let sps_label = self.params.sets[1]
-            .first()
-            .and_then(|sps| self.order.sps_label(sps));
-        if self.target.is_some() && (sps_label == self.target_layout || sps_label.is_none()) {
+        let sps = self.params.sets[1].first();
+        let sps_label = sps.and_then(|sps| self.order.sps_label(sps));
+        let color = sps.map_or(self.color, |sps| sps_color(self.codec, sps));
+        let same_range = color.range == self.color.range;
+        self.color = color;
+        if self.target.is_some()
+            && same_range
+            && (sps_label == self.target_layout || sps_label.is_none())
+        {
             return Ok(());
         }
         let first = *self.first_layout.get_or_insert(sps_label);
@@ -937,7 +973,8 @@ impl NalVtDecoder {
             .declared
             .filter(|_| sps_label.is_none() || sps_label == first);
         let label = declared.or(sps_label).unwrap_or(PixelFormat::Yuv420P);
-        let full_range = label.implied_color_range() == Some(oxideav_core::ColorRange::Full);
+        let full_range = color.range == ColorRange::Full
+            || label.implied_color_range() == Some(ColorRange::Full);
         let (request, _) = pixbuf::request_for_label(label, full_range).ok_or_else(|| {
             Error::unsupported(format!(
                 "videotoolbox: cannot deliver {} frames as {label:?} (stream layout)",
@@ -956,8 +993,12 @@ impl NalVtDecoder {
         let size = self.params.sets[1]
             .first()
             .and_then(|sps| sps_output_size(self.codec, sps));
-        self.shape
-            .predict(size.map(|s| s.0), size.map(|s| s.1), self.target);
+        self.shape.predict(
+            size.map(|s| s.0),
+            size.map(|s| s.1),
+            self.target,
+            self.color,
+        );
     }
 
     fn ensure_session(&mut self) -> Result<()> {
@@ -1082,6 +1123,7 @@ impl NalVtDecoder {
                 width,
                 height,
                 pixel_format: target,
+                color: self.color,
             };
             let seq = seq.unwrap_or(-1);
             let meta = self.pending.remove(&seq).unwrap_or(Submitted {
