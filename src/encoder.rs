@@ -890,12 +890,11 @@ impl VtEncoder {
 
         // Configure properties.
         // Allow frame reordering = false (reduces latency, simpler test).
-        let bool_false = unsafe { sys::cf_number_i32(vt, 0) };
+        // The property is a CFBoolean and defaults to true.
         let reorder_key = unsafe { sys::cf_string(vt, K_VT_ALLOW_FRAME_REORDER) };
         unsafe {
-            (vt.vt_session_set_property)(session, reorder_key, bool_false);
+            (vt.vt_session_set_property)(session, reorder_key, vt.cf_boolean_false);
             (vt.cf_release)(reorder_key);
-            (vt.cf_release)(bool_false);
         }
 
         // Profile level — `options["profile"]` (case-insensitive) overrides
@@ -936,14 +935,11 @@ impl VtEncoder {
             }
         }
 
-        // Real-time = true (kCFBooleanTrue = a special CF singleton, but VT
-        // also accepts a CFNumber 1).
-        let bool_true = unsafe { sys::cf_number_i32(vt, 1) };
+        // Real-time = true (a CFBoolean too).
         let rt_key = unsafe { sys::cf_string(vt, K_VT_REAL_TIME) };
         unsafe {
-            (vt.vt_session_set_property)(session, rt_key, bool_true);
+            (vt.vt_session_set_property)(session, rt_key, vt.cf_boolean_true);
             (vt.cf_release)(rt_key);
-            (vt.cf_release)(bool_true);
         }
 
         // Quality knob — `options["quality"]` parsed as a Float32 in

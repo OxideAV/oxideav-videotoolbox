@@ -2677,19 +2677,16 @@ impl BlobEncoder {
         }
 
         // RealTime + AllowFrameReordering=false keep the test deterministic.
-        let bool_false = unsafe { cf_number_i32(vt, 0) };
+        // Both properties are CFBooleans.
         let reorder_key = unsafe { cf_string(vt, "AllowFrameReordering") };
         unsafe {
-            (vt.vt_session_set_property)(session, reorder_key, bool_false);
+            (vt.vt_session_set_property)(session, reorder_key, vt.cf_boolean_false);
             (vt.cf_release)(reorder_key);
-            (vt.cf_release)(bool_false);
         }
-        let bool_true = unsafe { cf_number_i32(vt, 1) };
         let rt_key = unsafe { cf_string(vt, "RealTime") };
         unsafe {
-            (vt.vt_session_set_property)(session, rt_key, bool_true);
+            (vt.vt_session_set_property)(session, rt_key, vt.cf_boolean_true);
             (vt.cf_release)(rt_key);
-            (vt.cf_release)(bool_true);
         }
 
         // AverageBitRate — caller-supplied `bit_rate` (bits per second) is
