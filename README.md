@@ -235,7 +235,8 @@ for all three `pic_order_cnt_type`s, H.265 §8.3.1) and hold pictures in
 a buffer sorted by order count, releasing them when the stream's reorder
 depth is exceeded (H.264 VUI `max_num_reorder_frames`, else the level's
 `MaxDpbFrames`; H.265 `sps_max_num_reorder_pics`), when the container's
-decode timeline (`dts < pts` seen) proves them due, at a new coded video
+decode timeline (`dts < pts` seen; only for streams that do not state
+their reorder depth) proves them due, at a new coded video
 sequence, and in full at `flush`. Known limit: a
 `memory_management_control_operation` equal to 5 is not detected (the
 order-count history resets at IDR pictures only). RASL pictures

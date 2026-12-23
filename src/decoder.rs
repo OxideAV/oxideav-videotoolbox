@@ -1692,6 +1692,53 @@ mod tests {
         assert_eq!(units[1], vec![trail_first, trail_more]);
     }
 
+    /// Sets of different ids live side by side, one with a known id
+    /// replaces its predecessor, and the active SPS moves to the front.
+    #[test]
+    fn parameter_sets_are_filed_by_id() {
+        // PPS_H264 starts with pps_id ue(0) = "1", sps_id ue(0) = "1";
+        // 0b0101_1010 starts with pps_id 1 = "010", sps_id 0 = "1".
+        const PPS_1: &[u8] = &[0x68, 0x5A, 0x3C, 0xB2];
+        const PPS_1_NEW: &[u8] = &[0x68, 0x5B, 0x3C, 0xB2];
+        let mut ps = ParamSets::default();
+        for nal in [PPS_H264, PPS_1, PPS_H264, PPS_1_NEW] {
+            ps.file(NalCodec::H264, 2, nal);
+        }
+        assert_eq!(ps.sets[2], [PPS_H264, PPS_1_NEW]);
+
+        // HEVC VPS ids are the top four payload bits.
+        let vps = |id: u8| vec![0x40, 0x01, id << 4 | 0x0C];
+        for id in [0, 1, 1, 2] {
+            ps.file(NalCodec::Hevc, 0, &vps(id));
+        }
+        assert_eq!(ps.sets[0], [vps(0), vps(1), vps(2)]);
+
+        ps.file(NalCodec::H264, 1, SPS_H264);
+        ps.activate_sps(NalCodec::H264, 7);
+        assert_eq!(ps.sets[1].len(), 1);
+    }
+
+    #[test]
+    fn random_access_units_and_layers() {
+        let h264 = |unit: &[&[u8]]| NalCodec::H264.is_random_access(unit);
+        let p: &[u8] = &[0x41, 0x9A];
+        // user_data_unregistered (5, two bytes), then recovery_point (6).
+        let recovery: &[u8] = &[0x06, 0x05, 0x02, 0xAA, 0xBB, 0x06, 0x01, 0xC4, 0x80];
+        assert!(h264(&[&[0x65, 0x88]]));
+        assert!(h264(&[recovery, p]));
+        assert!(!h264(&[&recovery[..5], p]));
+        assert!(!h264(&[p]));
+        // A size that overruns the message ends the walk.
+        assert!(!has_recovery_point(&[0x05, 0xFF, 0xFF]));
+
+        let hevc = |t: u8| NalCodec::Hevc.is_random_access(&[&[t << 1, 1, 0x80]]);
+        assert!(hevc(19) && hevc(21) && !hevc(1) && !hevc(8));
+
+        assert!(NalCodec::Hevc.is_base_layer(&[0x02, 0x01]));
+        assert!(!NalCodec::Hevc.is_base_layer(&[0x02, 0x09])); // layer 1
+        assert!(!NalCodec::Hevc.is_base_layer(&[0x03, 0x01])); // layer 32
+    }
+
     #[test]
     fn avcc_and_hvcc_records_parse() {
         let mut avcc = vec![1, 0x64, 0x00, 0x0A, 0xFF, 0xE1];

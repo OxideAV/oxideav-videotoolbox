@@ -3499,6 +3499,27 @@ mod tests {
     }
 
     #[test]
+    fn picture_kinds_of_mpeg_units() {
+        use super::{FrameSplit, PictureKind as K, is_mpeg4_intra, picture_kind};
+        // temporal_reference 0, then picture_coding_type 1 / 2 / 3.
+        for (byte, kind) in [
+            (0x08, K::Reference),
+            (0x10, K::Reference),
+            (0x18, K::Bidirectional),
+        ] {
+            let unit = [0, 0, 1, 0xB3, 0x12, 0, 0, 1, 0x00, 0x00, byte, 0xFF];
+            assert_eq!(picture_kind(FrameSplit::Mpeg2Es, &unit), Some(kind));
+        }
+        assert_eq!(picture_kind(FrameSplit::Mpeg2Es, &[0, 0, 1, 0]), None);
+        assert_eq!(picture_kind(FrameSplit::Whole, &[0, 0, 1, 0, 0, 8]), None);
+        for (byte, intra) in [(0x00, true), (0x40, false), (0x80, false)] {
+            let unit = [0, 0, 1, 0xB6, byte];
+            assert_eq!(is_mpeg4_intra(&unit), intra);
+            assert_eq!(picture_kind(FrameSplit::Mpeg4PartTwoEs, &unit), None);
+        }
+    }
+
+    #[test]
     fn vp9_level_honours_size_and_side() {
         assert_eq!(super::vp9_level(256, 144), 10);
         assert_eq!(super::vp9_level(1280, 720), 31);

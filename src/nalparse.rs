@@ -898,6 +898,53 @@ mod tests {
         assert_eq!((pps.id, pps.sps_id), (0, 0));
     }
 
+    /// `video_signal_type` in the VUI: full range, BT.709 / BT.709 /
+    /// BT.709, with the reorder depth after it still found.
+    #[test]
+    fn vui_colour_signal() {
+        let vui = "0 0".to_owned() // no aspect ratio, no overscan
+            + "1 101 1 1 00000001 00000001 00000001"
+            + "0 0 0 0 0" // no chroma_loc, timing, HRDs, pic_struct
+            + "1 1" // bitstream_restriction, mvs over boundaries
+            + &[0, 0, 0, 0, 3].map(ue).concat();
+        let mut color = ColorSignal::unspecified();
+        let depth = parse_vui(&mut BitReader::new(&bits(&vui)), &mut color);
+        assert_eq!(depth, Some(3));
+        assert_eq!(color, ColorSignal::from_code_points(1, 1, 1, true));
+        // Absent: nothing is claimed.
+        let mut color = ColorSignal::unspecified();
+        parse_vui(&mut BitReader::new(&bits("0 0 0 0 0 0 0 0 0")), &mut color);
+        assert_eq!(color, ColorSignal::unspecified());
+    }
+
+    #[test]
+    fn rasl_pictures_are_skipped_only_where_decoding_starts() {
+        let sps = HevcSps {
+            id: 0,
+            chroma_format_idc: 1,
+            bit_depth: 8,
+            separate_colour_plane: false,
+            log2_max_pic_order_cnt_lsb: 8,
+            max_num_reorder_pics: 2,
+        };
+        let pic = |nal_unit_type, pic_order_cnt_lsb| HevcPictureInfo {
+            nal_unit_type,
+            temporal_id: 0,
+            pic_order_cnt_lsb,
+            sps_id: 0,
+        };
+        let mut st = HevcPocState::new();
+        st.next(&sps, &pic(21, 8)); // CRA at the head of the stream
+        st.next(&sps, &pic(9, 6));
+        assert!(st.skip_rasl);
+        st.next(&sps, &pic(1, 12));
+        st.next(&sps, &pic(21, 20)); // CRA in the middle of play
+        assert!(!st.skip_rasl);
+        st.sequence_start_pending = true; // end of sequence
+        st.next(&sps, &pic(21, 8));
+        assert!(st.skip_rasl);
+    }
+
     #[test]
     fn level_fallback_depth_and_poc_type_2() {
         let mut sps = H264Sps::parse(X264_SPS).unwrap();
