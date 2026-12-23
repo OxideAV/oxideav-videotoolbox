@@ -149,7 +149,11 @@ pub mod pixbuf;
 /// to the pure-Rust impls.
 #[cfg(feature = "registry")]
 pub fn register(ctx: &mut oxideav_core::RuntimeContext) {
-    use oxideav_core::{CodecCapabilities, CodecId, CodecInfo, CodecTag};
+    use oxideav_core::{CodecCapabilities, CodecId, CodecInfo, CodecTag, PixelFormat};
+
+    /// What the encoders take (see `encoder::input_pixel_format`);
+    /// pipelines convert other layouts first.
+    const ENCODER_INPUT: [PixelFormat; 2] = [PixelFormat::Yuv420P, PixelFormat::YuvJ420P];
 
     /// Demuxers say `h265`; image sequences and command lines also ask for
     /// `hevc`. The pure-Rust crate answers to both.
@@ -196,6 +200,7 @@ pub fn register(ctx: &mut oxideav_core::RuntimeContext) {
                     .with_intra_only(false)
                     .with_hardware(true)
                     .with_priority(10)
+                    .with_pixel_formats(ENCODER_INPUT.to_vec())
                     .with_encode(),
             )
             .encoder(encoder::make_h264_encoder),
@@ -231,6 +236,7 @@ pub fn register(ctx: &mut oxideav_core::RuntimeContext) {
                         .with_intra_only(false)
                         .with_hardware(true)
                         .with_priority(10)
+                        .with_pixel_formats(ENCODER_INPUT.to_vec())
                         .with_encode(),
                 )
                 .encoder(encoder::make_hevc_encoder),
@@ -259,7 +265,12 @@ pub fn register(ctx: &mut oxideav_core::RuntimeContext) {
     // ── JPEG encoder ───────────────────────────────────────────────────────
     ctx.codecs.register(
         CodecInfo::new(CodecId::new("mjpeg"))
-            .capabilities(jpeg_caps.clone().with_encode())
+            .capabilities(
+                jpeg_caps
+                    .clone()
+                    .with_pixel_formats(ENCODER_INPUT.to_vec())
+                    .with_encode(),
+            )
             .encoder(blob::make_jpeg_encoder),
     );
 
@@ -287,7 +298,12 @@ pub fn register(ctx: &mut oxideav_core::RuntimeContext) {
     // ── ProRes encoder ─────────────────────────────────────────────────────
     ctx.codecs.register(
         CodecInfo::new(CodecId::new("prores"))
-            .capabilities(prores_caps.clone().with_encode())
+            .capabilities(
+                prores_caps
+                    .clone()
+                    .with_pixel_formats(ENCODER_INPUT.to_vec())
+                    .with_encode(),
+            )
             .encoder(blob::make_prores_encoder),
     );
 

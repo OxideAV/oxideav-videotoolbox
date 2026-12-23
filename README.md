@@ -153,6 +153,14 @@ helpers so both paths have identical input semantics. Property keys are
 those declared in the macOS SDK header
 `VideoToolbox/VTCompressionProperties.h`.
 
+### Encoder input
+
+The encoders take 8-bit 4:2:0 frames (`Yuv420P`, `YuvJ420P`) and say so in
+their registered capabilities, so a pipeline converts other layouts
+first; asked for anything else they return `Unsupported`. Full-range
+frames (`YuvJ420P`, or `color_signal` says so) are handed over as `420f`,
+the others as `420v`.
+
 ### Output labels
 
 A decoder's frames — and `Decoder::output_pixel_format()` — are

@@ -17,8 +17,11 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
-use oxideav_core::{CodecId, CodecParameters, Error, Frame, Packet, PixelFormat, Result, TimeBase};
+use oxideav_core::{
+    CodecId, CodecParameters, ColorRange, Error, Frame, Packet, PixelFormat, Result, TimeBase,
+};
 
+use crate::pixbuf;
 use crate::sys::{self, CMTime, K_OS_STATUS_NO_ERROR};
 
 // kCMVideoCodecType_H264 = 'avc1' = 0x61766331
@@ -566,8 +569,27 @@ fn hevc_profile_string(opt: &str) -> Option<&'static str> {
     }
 }
 
-// kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange = '420v'
-const K_CV_PIXEL_FORMAT_NV12: u32 = 0x34323076;
+/// The pixel format to hand the frames of a stream over in. The encoders
+/// here take 8-bit 4:2:0 alone (the frames are converted to its
+/// bi-planar form), in the range the stream has: the encoder records it,
+/// and the JPEG one, whose output is always full range, converts from
+/// it. Any other layout is refused, so the caller converts first or
+/// picks another encoder; read as 4:2:0 bytes it would come out garbled.
+pub(crate) fn input_pixel_format(params: &CodecParameters) -> Result<u32> {
+    let label = params.pixel_format.unwrap_or(PixelFormat::Yuv420P);
+    if !matches!(label, PixelFormat::Yuv420P | PixelFormat::YuvJ420P) {
+        return Err(Error::unsupported(format!(
+            "videotoolbox: cannot encode {label:?} frames, only 8-bit 4:2:0"
+        )));
+    }
+    let full_range = params.color_signal.range == ColorRange::Full
+        || label.implied_color_range() == Some(ColorRange::Full);
+    Ok(if full_range {
+        pixbuf::FOURCC_420F
+    } else {
+        pixbuf::FOURCC_420V
+    })
+}
 
 // ─────────────────────────── Callback state ───────────────────────────────────
 
@@ -873,6 +895,8 @@ pub struct VtEncoder {
     pts_counter: i64,
     width: usize,
     height: usize,
+    /// `kCVPixelFormatType_*` of the frames handed over.
+    input_format: u32,
     /// Per-frame duration in the output time base (µs), derived from the
     /// caller's frame rate (`options["expected_frame_rate"]` or
     /// `params.frame_rate`). `None` when no cadence is known — output
@@ -905,6 +929,7 @@ impl VtEncoder {
         params: &CodecParameters,
     ) -> Result<Box<dyn oxideav_core::Encoder>> {
         let vt = sys::vtable().map_err(|e| Error::unsupported(format!("videotoolbox: {e}")))?;
+        let input_format = input_pixel_format(params)?;
 
         let width = params.width.unwrap_or(320) as usize;
         let height = params.height.unwrap_or(240) as usize;
@@ -1136,7 +1161,8 @@ impl VtEncoder {
         let mut output_params = CodecParameters::video(params.codec_id.clone());
         output_params.width = Some(width as u32);
         output_params.height = Some(height as u32);
-        output_params.pixel_format = Some(PixelFormat::Yuv420P);
+        output_params.pixel_format = params.pixel_format.or(Some(PixelFormat::Yuv420P));
+        output_params.color_signal = params.color_signal;
         output_params.frame_rate = params.frame_rate;
         output_params.bit_rate = params.bit_rate;
 
@@ -1149,6 +1175,7 @@ impl VtEncoder {
             pts_counter: 0,
             width,
             height,
+            input_format,
             frame_duration_us: frame_duration_us(params),
         }))
     }
@@ -1159,7 +1186,7 @@ impl VtEncoder {
         vt: &sys::Vtable,
         frame: &oxideav_core::VideoFrame,
     ) -> Result<sys::CVPixelBufferRef> {
-        i420_to_nv12_pixel_buffer(vt, frame, self.width, self.height)
+        i420_to_nv12_pixel_buffer(vt, frame, self.width, self.height, self.input_format)
     }
 }
 
@@ -1212,8 +1239,9 @@ unsafe extern "C" fn release_planes(
     }
 }
 
-/// Convert an I420 `VideoFrame` → biplanar NV12 `CVPixelBuffer`
-/// (`'420v'`), the layout VT's hardware encoders prefer. Shared by the
+/// Convert an I420 `VideoFrame` → biplanar NV12 `CVPixelBuffer` of
+/// `pixel_format` (`'420v'` or `'420f'`, see [`input_pixel_format`]), the
+/// layout VT's hardware encoders prefer. Shared by the
 /// H.264 / HEVC path here and the MJPEG / ProRes path in `blob.rs`.
 ///
 /// The NV12 copy is heap-owned (`PlaneBoxes`) and handed to CoreVideo
@@ -1224,6 +1252,7 @@ pub(crate) fn i420_to_nv12_pixel_buffer(
     frame: &oxideav_core::VideoFrame,
     width: usize,
     height: usize,
+    pixel_format: u32,
 ) -> Result<sys::CVPixelBufferRef> {
     if frame.planes.len() < 3 {
         return Err(Error::invalid("expected I420 frame with 3 planes"));
@@ -1300,7 +1329,7 @@ pub(crate) fn i420_to_nv12_pixel_buffer(
             std::ptr::null_mut(),
             width,
             height,
-            K_CV_PIXEL_FORMAT_NV12,
+            pixel_format,
             std::ptr::null_mut(), // dataPtr (base of all planes combined, can be NULL)
             0,                    // dataSize
             2,
@@ -1478,6 +1507,25 @@ mod tests {
         parse_keyframe_interval_duration, resolve_expected_frame_rate,
     };
     use oxideav_core::{CodecId, CodecParameters, Rational};
+
+    #[test]
+    fn only_8_bit_420_goes_in_with_its_range() {
+        use super::input_pixel_format;
+        use crate::pixbuf::{FOURCC_420F, FOURCC_420V};
+        use oxideav_core::{ColorSignal, Error, PixelFormat as P};
+        let mut p = CodecParameters::video(CodecId::new("h264"));
+        assert_eq!(input_pixel_format(&p).unwrap(), FOURCC_420V);
+        p.pixel_format = Some(P::YuvJ420P);
+        assert_eq!(input_pixel_format(&p).unwrap(), FOURCC_420F);
+        p.pixel_format = Some(P::Yuv420P);
+        assert_eq!(input_pixel_format(&p).unwrap(), FOURCC_420V);
+        p.color_signal = ColorSignal::from_code_points(1, 1, 1, true);
+        assert_eq!(input_pixel_format(&p).unwrap(), FOURCC_420F);
+        for other in [P::Yuv420P10Le, P::Yuv422P, P::Yuv444P, P::Rgb24] {
+            p.pixel_format = Some(other);
+            assert!(matches!(input_pixel_format(&p), Err(Error::Unsupported(_))));
+        }
+    }
 
     /// Frames without a time follow the cadence, in the µs the output
     /// packets count.

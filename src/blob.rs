@@ -39,7 +39,7 @@ use oxideav_core::{
 
 use crate::encoder::{
     Encoded, HardwareMode, TICKS_PER_SECOND, build_hw_spec_dict, frame_duration_us, frame_time,
-    i420_to_nv12_pixel_buffer, parse_constant_bit_rate, parse_data_rate_limits,
+    i420_to_nv12_pixel_buffer, input_pixel_format, parse_constant_bit_rate, parse_data_rate_limits,
     parse_hardware_mode, parse_keyframe_interval, parse_keyframe_interval_duration,
     resolve_expected_frame_rate, vt_error,
 };
@@ -2621,6 +2621,8 @@ pub struct BlobEncoder {
     pts_counter: i64,
     width: usize,
     height: usize,
+    /// `kCVPixelFormatType_*` of the frames handed over.
+    input_format: u32,
     /// Per-frame duration in the output time base (µs), derived from the
     /// caller's frame rate. `None` when no cadence is known.
     frame_duration_us: Option<i64>,
@@ -2636,6 +2638,7 @@ impl BlobEncoder {
         params: &CodecParameters,
     ) -> Result<Box<dyn Encoder>> {
         let vt = sys::vtable().map_err(|e| Error::unsupported(format!("videotoolbox: {e}")))?;
+        let input_format = input_pixel_format(params)?;
 
         let width = params.width.unwrap_or(320) as usize;
         let height = params.height.unwrap_or(240) as usize;
@@ -2830,7 +2833,8 @@ impl BlobEncoder {
         let mut output_params = CodecParameters::video(CodecId::new(codec_id));
         output_params.width = Some(width as u32);
         output_params.height = Some(height as u32);
-        output_params.pixel_format = Some(PixelFormat::Yuv420P);
+        output_params.pixel_format = params.pixel_format.or(Some(PixelFormat::Yuv420P));
+        output_params.color_signal = params.color_signal;
         output_params.frame_rate = params.frame_rate;
         output_params.bit_rate = params.bit_rate;
 
@@ -2843,6 +2847,7 @@ impl BlobEncoder {
             pts_counter: 0,
             width,
             height,
+            input_format,
             frame_duration_us: frame_duration_us(params),
         }))
     }
@@ -2855,7 +2860,7 @@ impl BlobEncoder {
         vt: &sys::Vtable,
         frame: &VideoFrame,
     ) -> Result<sys::CVPixelBufferRef> {
-        i420_to_nv12_pixel_buffer(vt, frame, self.width, self.height)
+        i420_to_nv12_pixel_buffer(vt, frame, self.width, self.height, self.input_format)
     }
 }
 
