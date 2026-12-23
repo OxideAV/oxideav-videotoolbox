@@ -74,6 +74,8 @@ struct DecCallbackState {
     /// `pixbuf::pixel_buffer_to_frame`).
     frames: VecDeque<(VideoFrame, PixelFormat, (u32, u32))>,
     error: Option<String>,
+    /// Status saying the session is gone (see `sys::is_session_lost`).
+    lost: Option<i32>,
 }
 
 impl DecCallbackState {
@@ -81,6 +83,7 @@ impl DecCallbackState {
         Arc::new(Mutex::new(Self {
             frames: VecDeque::new(),
             error: None,
+            lost: None,
         }))
     }
 }
@@ -101,6 +104,10 @@ unsafe extern "C" fn dec_callback(
         Err(_) => return,
     };
 
+    if sys::is_session_lost(status) {
+        guard.lost = Some(status);
+        return;
+    }
     if status != K_OS_STATUS_NO_ERROR {
         guard.error = Some(format!(
             "VT blob-decode callback: OSStatus {}",
@@ -1524,6 +1531,37 @@ fn mpeg2_sequence_size(unit: &[u8]) -> Option<(usize, usize)> {
     Some((w as usize, h as usize))
 }
 
+/// The part a picture plays in display order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PictureKind {
+    /// I- and P-pictures: B-pictures decoded later may come before them.
+    Reference,
+    Bidirectional,
+}
+
+/// Kind of the picture in an MPEG-2 unit (`picture_coding_type`, ISO/IEC
+/// 13818-2 §6.2.3); `None` for the other framers, whose pictures are
+/// delivered as they come. That includes MPEG-4 Part 2: the system
+/// decoder opens no session for streams that announce B-VOPs.
+fn picture_kind(framer: FrameSplit, unit: &[u8]) -> Option<PictureKind> {
+    if framer != FrameSplit::Mpeg2Es {
+        return None;
+    }
+    let at = unit.windows(4).position(|w| w == [0, 0, 1, 0x00])?;
+    // temporal_reference(10), picture_coding_type(3)
+    match (unit.get(at + 5)? >> 3) & 7 {
+        3 => Some(PictureKind::Bidirectional),
+        _ => Some(PictureKind::Reference),
+    }
+}
+
+/// `true` when `unit` holds an MPEG-4 Part 2 I-VOP (`vop_coding_type` 0,
+/// ISO/IEC 14496-2 §6.2.5).
+fn is_mpeg4_intra(unit: &[u8]) -> bool {
+    unit.windows(5)
+        .any(|w| w[..4] == [0, 0, 1, 0xB6] && w[4] >> 6 == 0)
+}
+
 /// `true` when an MPEG-4 Part 2 header prefix holds a Video Object
 /// Layer start code (`00 00 01 20..2F`, ISO/IEC 14496-2 Table 6-3) —
 /// a GOV-only prefix does not re-configure the stream.
@@ -1578,6 +1616,12 @@ pub struct BlobDecoder {
     fmt_desc: sys::CMVideoFormatDescriptionRef,
     state: Arc<Mutex<DecCallbackState>>,
     output_queue: VecDeque<(VideoFrame, Shape)>,
+    /// The last reference picture of an MPEG-2 stream: it is shown after the B-pictures that follow it in decode order,
+    /// that is when the next reference picture arrives.
+    held: Option<(VideoFrame, Shape)>,
+    /// A session was lost: units are passed over until one a new session
+    /// can start with.
+    resync: bool,
     pts_counter: i64,
     flushed: bool,
     /// Hardware-acceleration policy from `options["hardware"]`.
@@ -1655,6 +1699,8 @@ impl BlobDecoder {
             fmt_desc: std::ptr::null_mut(),
             state: DecCallbackState::new(),
             output_queue: VecDeque::new(),
+            held: None,
+            resync: false,
             pts_counter: 0,
             flushed: false,
             hw_mode: params.options.get("hardware").and_then(parse_hardware_mode),
@@ -1795,9 +1841,12 @@ impl BlobDecoder {
         Ok(())
     }
 
-    fn submit_frame(&mut self, frame_bytes: &[u8], pts: Option<i64>) -> Result<()> {
+    /// Decode one unit on the live session. Returns the status of the
+    /// call, or the one its callback got when that says the session is
+    /// lost; other callback errors stay with [`Self::take_error`].
+    fn submit_frame(&mut self, frame_bytes: &[u8], pts: Option<i64>) -> Result<sys::OSStatus> {
         if frame_bytes.is_empty() {
-            return Ok(());
+            return Ok(K_OS_STATUS_NO_ERROR);
         }
         let vt = sys::vtable().map_err(|e| Error::unsupported(format!("videotoolbox: {e}")))?;
 
@@ -1869,11 +1918,45 @@ impl BlobDecoder {
             )
         };
         unsafe { (vt.cf_release)(sample_buf) };
-        if dec_status != K_OS_STATUS_NO_ERROR {
-            return Err(vt_error("VTDecompressionSessionDecodeFrame", dec_status));
+        if dec_status == K_OS_STATUS_NO_ERROR {
+            unsafe { (vt.vt_decomp_finish)(self.session) };
         }
-        unsafe { (vt.vt_decomp_finish)(self.session) };
-        Ok(())
+        let lost = self.state.lock().ok().and_then(|mut g| g.lost.take());
+        Ok(lost.unwrap_or(dec_status))
+    }
+
+    /// Invalidate and release the live session. Decoding is synchronous,
+    /// so its pictures are already with the callback state.
+    fn teardown_session(&mut self) {
+        if let Ok(vt) = sys::vtable() {
+            // Per VTDecompressionSession.h: invalidate to tear the
+            // session down, then CFRelease the object reference —
+            // sessions are CF objects and invalidating alone leaks them.
+            unsafe {
+                if !self.session.is_null() {
+                    (vt.vt_decomp_invalidate)(self.session);
+                    (vt.cf_release)(self.session);
+                }
+                if !self.fmt_desc.is_null() {
+                    (vt.cf_release)(self.fmt_desc);
+                }
+            }
+        }
+        self.session = std::ptr::null_mut();
+        self.fmt_desc = std::ptr::null_mut();
+    }
+
+    /// Whether a fresh session can start decoding at `unit`: every JPEG
+    /// and ProRes picture; for the others a unit that carries the
+    /// stream's headers, or an MPEG-4 I-VOP (the VOL is in the session's
+    /// configuration record).
+    fn is_random_access(&self, unit: &[u8]) -> bool {
+        match (self.framer, self.codec_type) {
+            (FrameSplit::Whole, K_CM_VIDEO_CODEC_TYPE_VP9) => vp9_key_frame_header(unit).is_some(),
+            (FrameSplit::Whole, _) => true,
+            (FrameSplit::Mpeg4PartTwoEs, _) => is_mpeg4_intra(unit),
+            _ => self.header_config(unit).is_some(),
+        }
     }
 
     /// The session configuration `unit` calls for, when it differs from
@@ -1887,6 +1970,15 @@ impl BlobDecoder {
     /// `esds` from a new VOL, VVC `vvcC`). `None` when the unit carries
     /// no such header or it matches the live configuration.
     fn coded_config(&self, unit: &[u8]) -> Option<CodedConfig> {
+        let next = self.header_config(unit)?;
+        let size_changed = next.size != (self.width, self.height);
+        let atom_changed = next.atom.is_some() && self.extradata != next.atom;
+        let layout_changed = !self.declared && next.layout.is_some() && self.target != next.layout;
+        (size_changed || atom_changed || layout_changed).then_some(next)
+    }
+
+    /// The configuration stated by the headers in `unit`, if any.
+    fn header_config(&self, unit: &[u8]) -> Option<CodedConfig> {
         let current = (self.width, self.height);
         let next = match self.framer {
             FrameSplit::Whole => match self.codec_type {
@@ -1953,12 +2045,7 @@ impl BlobDecoder {
                 }
             }
         };
-        if next.size.0 == 0 || next.size.1 == 0 {
-            return None;
-        }
-        let atom_changed = next.atom.is_some() && self.extradata != next.atom;
-        let layout_changed = !self.declared && next.layout.is_some() && self.target != next.layout;
-        (next.size != current || atom_changed || layout_changed).then_some(next)
+        (next.size.0 > 0 && next.size.1 > 0).then_some(next)
     }
 
     /// Adopt `next`: drain and release the live session (its pictures
@@ -1967,20 +2054,12 @@ impl BlobDecoder {
     /// Before the first frame the stated description follows the new
     /// size.
     fn reconfigure(&mut self, next: CodedConfig) -> Result<()> {
-        if !self.session.is_null()
-            && let Ok(vt) = sys::vtable()
-        {
-            unsafe {
-                (vt.vt_decomp_wait)(self.session);
-                (vt.vt_decomp_invalidate)(self.session);
-                (vt.cf_release)(self.session);
-                if !self.fmt_desc.is_null() {
-                    (vt.cf_release)(self.fmt_desc);
-                }
-            }
-            self.session = std::ptr::null_mut();
-            self.fmt_desc = std::ptr::null_mut();
+        if !self.session.is_null() {
+            self.teardown_session();
             self.pull_frames();
+            // The new configuration opens with a random-access picture:
+            // nothing after it is shown before the old ones.
+            self.output_queue.extend(self.held.take());
         }
         (self.width, self.height) = next.size;
         if next.atom.is_some() {
@@ -2018,21 +2097,37 @@ impl BlobDecoder {
     /// label. A frame that cannot be brought to the target is an error
     /// (recorded, surfaced on the next call) — never a mislabelled frame.
     fn pull_frames(&mut self) {
+        self.pull_frames_as(None, None);
+    }
+
+    /// [`Self::pull_frames`] for the picture of a unit that was submitted
+    /// with `pts` (`None`: a further picture of its packet, whose time is
+    /// not known), putting it in display order when its `kind` is known:
+    /// VideoToolbox returns them in decode order, where a reference
+    /// picture comes before the B-pictures shown ahead of it (ISO/IEC
+    /// 13818-2 §6.1.1.11).
+    fn pull_frames_as(&mut self, kind: Option<PictureKind>, pts: Option<i64>) {
         let Ok(mut g) = self.state.lock() else {
             return;
         };
         while let Some((f, native, (width, height))) = g.frames.pop_front() {
             let target = self.target.unwrap_or(native);
             match pixbuf::deliver_as(f, native, target) {
-                Some(frame) => self.output_queue.push_back((
-                    frame,
-                    Shape {
+                Some(mut frame) => {
+                    // Not the filler stamp of a unit without one.
+                    frame.pts = pts;
+                    let shape = Shape {
                         width,
                         height,
                         pixel_format: target,
                         color: self.color,
-                    },
-                )),
+                    };
+                    let due = match kind {
+                        None | Some(PictureKind::Bidirectional) => Some((frame, shape)),
+                        Some(PictureKind::Reference) => self.held.replace((frame, shape)),
+                    };
+                    self.output_queue.extend(due);
+                }
                 None => {
                     g.error = Some(format!(
                         "VideoToolbox delivered {native:?} frames but the stream is labelled {target:?}"
@@ -2066,21 +2161,7 @@ impl BlobDecoder {
 
 impl Drop for BlobDecoder {
     fn drop(&mut self) {
-        if let Ok(vt) = sys::vtable() {
-            if !self.session.is_null() {
-                // Per VTDecompressionSession.h: invalidate to tear the
-                // session down, then CFRelease the object reference —
-                // sessions are CF objects and invalidating alone leaks
-                // them.
-                unsafe {
-                    (vt.vt_decomp_invalidate)(self.session);
-                    (vt.cf_release)(self.session);
-                }
-            }
-            if !self.fmt_desc.is_null() {
-                unsafe { (vt.cf_release)(self.fmt_desc) };
-            }
-        }
+        self.teardown_session();
     }
 }
 
@@ -2224,14 +2305,36 @@ impl Decoder for BlobDecoder {
             // A unit that re-configures the stream (a picture header of
             // another size, a new configuration record) gets a session
             // built for it; pictures of the old session are drained first.
+            if self.resync && !self.is_random_access(unit) {
+                continue;
+            }
             if let Some(next) = self.coded_config(unit) {
                 self.reconfigure(next)?;
             }
             self.ensure_session()?;
             let pts = if idx == 0 { packet.pts } else { None };
-            self.submit_frame(unit, pts)?;
+            let mut status = self.submit_frame(unit, pts)?;
+            if sys::is_session_lost(status) {
+                // The system took the session away. Replace it here if
+                // decoding can start at this unit, else at the next where
+                // it can; the error tells why there is a gap.
+                self.teardown_session();
+                self.resync = true;
+                if self.is_random_access(unit) {
+                    self.ensure_session()?;
+                    status = self.submit_frame(unit, pts)?;
+                }
+            }
+            if status != K_OS_STATUS_NO_ERROR {
+                if sys::is_session_lost(status) {
+                    self.teardown_session();
+                }
+                self.pull_frames();
+                return Err(vt_error("VTDecompressionSessionDecodeFrame", status));
+            }
+            self.resync = false;
+            self.pull_frames_as(picture_kind(self.framer, unit), pts);
         }
-        self.pull_frames();
         // Decoding is synchronous here (no decode flags), so an error the
         // callback recorded for *this* packet is already visible: report
         // it now rather than on a next call that may never come (a
@@ -2270,6 +2373,7 @@ impl Decoder for BlobDecoder {
             unsafe { (vt.vt_decomp_wait)(self.session) };
         }
         self.pull_frames();
+        self.output_queue.extend(self.held.take());
         self.flushed = true;
         if let Some(e) = self.take_error() {
             return Err(e);
@@ -2293,6 +2397,7 @@ impl Decoder for BlobDecoder {
             g.error = None;
         }
         self.output_queue.clear();
+        self.held = None;
         self.flushed = false;
         Ok(())
     }

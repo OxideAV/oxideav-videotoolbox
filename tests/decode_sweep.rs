@@ -250,22 +250,29 @@ fn mpeg2_and_mpeg4_part2_sweep() {
             eprintln!("{encoder}: producer unavailable");
             continue;
         }
-        // Intra + P only: the elementary-stream path emits in decode order.
-        let Some(es) = produce(&ffmpeg, encoder, &["-bf", "0", "-g", "6"], ext) else {
-            eprintln!("{encoder}: producer failed");
-            continue;
-        };
-        let reference = reference(&ffmpeg, encoder, ext);
-        let Some(mut dec) = skip_or(factory(&params(id, None)), encoder) else {
-            continue;
-        };
-        gate(
-            encoder,
-            dec.as_mut(),
-            &packets(vec![es], None, TimeBase::new(1, 25)),
-            Some(&reference),
-            false,
-        );
+        // Without and with B-pictures, whose decode order is not the
+        // display order the reference is in.
+        for b_pictures in ["0", "2"] {
+            if b_pictures == "2" && encoder != "mpeg2video" {
+                continue;
+            }
+            let tag = format!("{encoder} -bf {b_pictures}");
+            let Some(es) = produce(&ffmpeg, encoder, &["-bf", b_pictures, "-g", "6"], ext) else {
+                eprintln!("{tag}: producer failed");
+                continue;
+            };
+            let reference = reference(&ffmpeg, encoder, ext);
+            let Some(mut dec) = skip_or(factory(&params(id, None)), &tag) else {
+                continue;
+            };
+            gate(
+                &tag,
+                dec.as_mut(),
+                &packets(vec![es], None, TimeBase::new(1, 25)),
+                Some(&reference),
+                false,
+            );
+        }
     }
 }
 
