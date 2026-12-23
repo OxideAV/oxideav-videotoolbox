@@ -1706,6 +1706,7 @@ impl Decoder for NalVtDecoder {
             let mut vcl: Vec<&[u8]> = Vec::with_capacity(unit.len());
             let mut first_vcl: Option<(u8, &[u8])> = None;
             let mut picture_header: Option<&[u8]> = None;
+            let mut ends_sequence = false;
             for &nal in unit {
                 let Some(t) = self.codec.nal_type(nal) else {
                     continue;
@@ -1722,8 +1723,14 @@ impl Decoder for NalVtDecoder {
                     }
                     None => {
                         match (self.codec, t) {
+                            // It comes last in its access unit and is
+                            // about the picture after that.
                             (NalCodec::Hevc, 36 | 37) | (NalCodec::Vvc, 21 | 22) => {
-                                self.order.end_of_sequence();
+                                if first_vcl.is_some() {
+                                    ends_sequence = true;
+                                } else {
+                                    self.order.end_of_sequence();
+                                }
                             }
                             (NalCodec::Vvc, 19) => picture_header = Some(nal),
                             _ => {}
@@ -1760,6 +1767,9 @@ impl Decoder for NalVtDecoder {
                 (self.depth, self.depth_is_exact) = (p.depth, p.depth_is_exact);
                 p.count
             });
+            if ends_sequence {
+                self.order.end_of_sequence();
+            }
 
             // A frame coded as two fields is still one frame for
             // VideoToolbox: both pictures go in one sample, and one image
