@@ -33,6 +33,14 @@ pub struct BitReader {
 }
 
 impl BitReader {
+    /// Reader over the start of a slice NAL unit's payload. The fields
+    /// read here sit in the first few dozen bytes; the slice data after
+    /// them can run to megabytes.
+    fn slice_header(nal_payload: &[u8]) -> Self {
+        const HEAD: usize = 128;
+        Self::new(&nal_payload[..nal_payload.len().min(HEAD)])
+    }
+
     /// Reader over the payload that follows a NAL unit header.
     pub fn new(nal_payload: &[u8]) -> Self {
         // Remove emulation_prevention_three_byte (§7.4.1 / H.265 §7.4.2).
@@ -242,6 +250,12 @@ impl H264Sps {
         let frame_mbs = (self.pic_width_in_mbs * self.frame_height_in_mbs).max(1);
         (max_dpb_mbs(self.level_idc) / frame_mbs).clamp(1, 16) as usize
     }
+
+    /// Whether [`reorder_depth`](Self::reorder_depth) is what the stream
+    /// states, rather than the upper bound of its level.
+    pub fn reorder_depth_is_exact(&self) -> bool {
+        self.max_num_reorder_frames.is_some() || self.pic_order_cnt_type == 2
+    }
 }
 
 /// §7.3.2.1.1.1 `scaling_list( )`: walk the `delta_scale` entries.
@@ -397,7 +411,7 @@ pub fn h264_slice_info(
     let nal_ref_idc = (nal.first()? >> 5) & 3;
     let nal_unit_type = nal[0] & 0x1F;
     let idr = nal_unit_type == 5;
-    let mut r = BitReader::new(&nal[1..]);
+    let mut r = BitReader::slice_header(&nal[1..]);
     r.ue()?; // first_mb_in_slice
     r.ue()?; // slice_type
     let pps = pps_by_id.get(&r.ue()?)?;
@@ -710,7 +724,7 @@ pub fn hevc_slice_info(
 ) -> Option<HevcPictureInfo> {
     let nal_unit_type = (nal.first()? >> 1) & 0x3F;
     let temporal_id = (nal.get(1)? & 0x07).checked_sub(1)? as u32;
-    let mut r = BitReader::new(&nal[2..]);
+    let mut r = BitReader::slice_header(&nal[2..]);
     if !r.flag()? {
         return None; // not the first slice segment of the picture
     }
@@ -749,6 +763,9 @@ pub struct HevcPocState {
     /// = 1): first picture, after an end-of-sequence NAL unit, or any
     /// IDR / BLA.
     pub sequence_start_pending: bool,
+    /// The last IRAP picture started a sequence: the RASL pictures that
+    /// follow it refer to pictures before it, which are not there.
+    pub skip_rasl: bool,
 }
 
 impl HevcPocState {
@@ -781,6 +798,9 @@ impl HevcPocState {
         if p.temporal_id == 0 && !p.excluded_from_prev_tid0() {
             self.prev_tid0_lsb = lsb;
             self.prev_tid0_msb = msb;
+        }
+        if p.is_irap() {
+            self.skip_rasl = starts_sequence;
         }
         self.sequence_start_pending = false;
         (msb + lsb, starts_sequence)

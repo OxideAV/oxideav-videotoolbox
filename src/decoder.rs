@@ -57,7 +57,7 @@ use oxideav_core::{
 
 use crate::encoder::{HardwareMode, build_hw_spec_dict, parse_hardware_mode, vt_error};
 use crate::nalparse::{
-    H264PocState, H264Pps, H264Sps, HevcPocState, HevcPps, HevcSps, h264_slice_info,
+    BitReader, H264PocState, H264Pps, H264Sps, HevcPocState, HevcPps, HevcSps, h264_slice_info,
     hevc_slice_info,
 };
 use crate::pixbuf;
@@ -226,6 +226,41 @@ impl NalCodec {
         }
     }
 
+    /// Identifier of a parameter-set NAL unit within its slot.
+    fn param_set_id(self, slot: usize, nal: &[u8]) -> Option<u32> {
+        match (self, slot) {
+            (NalCodec::H264, 1) => H264Sps::parse(nal).map(|s| s.id),
+            (NalCodec::H264, _) => H264Pps::parse(nal).map(|p| p.id),
+            // vps_video_parameter_set_id: the first four payload bits.
+            (NalCodec::Hevc, 0) => nal.get(2).map(|b| u32::from(b >> 4)),
+            (NalCodec::Hevc, 1) => HevcSps::parse(nal).map(|s| s.id),
+            (NalCodec::Hevc, _) => HevcPps::parse(nal).map(|p| p.id),
+        }
+    }
+
+    /// `true` for a NAL unit of the base layer. HEVC streams can carry a
+    /// second view or an alpha plane in higher layers (`nuh_layer_id`),
+    /// with their own parameter sets under the same ids; a session
+    /// decodes the base layer alone.
+    fn is_base_layer(self, nal: &[u8]) -> bool {
+        match self {
+            NalCodec::H264 => true,
+            NalCodec::Hevc => nal.len() < 2 || (nal[0] & 1 == 0 && nal[1] >> 3 == 0),
+        }
+    }
+
+    /// `true` when decoding can start at this access unit: an IDR
+    /// picture or a recovery point SEI message (H.264 §D.2.8), an H.265
+    /// IRAP picture.
+    fn is_random_access(self, unit: &[&[u8]]) -> bool {
+        unit.iter().any(|nal| match (self, self.nal_type(nal)) {
+            (NalCodec::H264, Some(5)) => true,
+            (NalCodec::H264, Some(6)) => has_recovery_point(&nal[1..]),
+            (NalCodec::Hevc, Some(t)) => (16..=23).contains(&t),
+            _ => false,
+        })
+    }
+
     /// `true` when a VCL NAL unit starts a new coded picture: H.264
     /// §7.4.1.2.4 (`first_mb_in_slice == 0`, the first `ue(v)` of the
     /// slice header, i.e. the first bit after the NAL header is 1);
@@ -248,6 +283,28 @@ impl NalCodec {
             NalCodec::Hevc => matches!(nal_type, 32..=35 | 39 | 41..=44),
         }
     }
+}
+
+/// Whether an H.264 SEI payload (§7.3.2.3.1) holds a recovery point
+/// message (`payloadType` 6).
+fn has_recovery_point(payload: &[u8]) -> bool {
+    let mut r = BitReader::new(payload);
+    let mut number = || -> Option<(u32, u32)> {
+        // payloadType, then payloadSize: runs of 0xFF plus a last byte.
+        let mut out = [0u32; 2];
+        for n in &mut out {
+            loop {
+                let byte = r.bits(8)?;
+                *n += byte;
+                if byte != 0xFF {
+                    break;
+                }
+            }
+        }
+        r.skip(out[1] as usize * 8)?;
+        Some((out[0], out[1]))
+    };
+    std::iter::from_fn(&mut number).any(|(kind, _)| kind == 6)
 }
 
 /// Group the NAL units of one packet into access units (one coded
@@ -298,14 +355,39 @@ impl ParamSets {
         !self.sets[1].is_empty() && !self.sets[2].is_empty()
     }
 
-    /// File a parameter-set NAL unit. Returns `true` when the active
-    /// set changed (a new NAL replaces every earlier one in its slot).
-    fn file(&mut self, slot: usize, nal: &[u8]) -> bool {
-        if self.sets[slot].len() == 1 && self.sets[slot][0] == nal {
-            return false;
+    /// File a parameter-set NAL unit: it replaces the one with the same
+    /// id, or joins the others. Pictures may switch between the sets a
+    /// stream has sent at any time, so all of them stay.
+    fn file(&mut self, codec: NalCodec, slot: usize, nal: &[u8]) {
+        let set = &mut self.sets[slot];
+        if set.iter().any(|n| n == nal) {
+            return;
         }
-        self.sets[slot] = vec![nal.to_vec()];
-        true
+        let Some(id) = codec.param_set_id(slot, nal) else {
+            // Unreadable: take it for the whole story.
+            *set = vec![nal.to_vec()];
+            return;
+        };
+        match set
+            .iter_mut()
+            .find(|n| codec.param_set_id(slot, n) == Some(id))
+        {
+            Some(old) => *old = nal.to_vec(),
+            None => set.push(nal.to_vec()),
+        }
+    }
+
+    /// Put the SPS a picture refers to first: that is the one CoreMedia
+    /// takes the picture size from.
+    fn activate_sps(&mut self, codec: NalCodec, id: u32) {
+        let set = &mut self.sets[1];
+        if set.len() > 1
+            && let Some(at) = set
+                .iter()
+                .position(|n| codec.param_set_id(1, n) == Some(id))
+        {
+            set[..=at].rotate_right(1);
+        }
     }
 
     /// Parse `extradata`: an `avcC` record (ISO/IEC 14496-15 §5.3.3.1.2),
@@ -389,7 +471,9 @@ fn parse_hvcc(buf: &[u8]) -> Option<ParamSets> {
             pos += 2;
             let nal = buf.get(pos..pos + len)?;
             pos += len;
-            if let Some(slot) = NalCodec::Hevc.param_set_slot(nal_type) {
+            if let Some(slot) = NalCodec::Hevc.param_set_slot(nal_type)
+                && NalCodec::Hevc.is_base_layer(nal)
+            {
                 ps.sets[slot].push(nal.to_vec());
             }
         }
@@ -410,6 +494,8 @@ struct CallbackState {
     /// submitted with.
     frames: VecDeque<Delivered>,
     error: Option<String>,
+    /// Status saying the session is gone (see `sys::is_session_lost`).
+    lost: Option<i32>,
 }
 
 impl CallbackState {
@@ -417,6 +503,7 @@ impl CallbackState {
         Arc::new(Mutex::new(Self {
             frames: VecDeque::new(),
             error: None,
+            lost: None,
         }))
     }
 }
@@ -442,6 +529,10 @@ unsafe extern "C" fn decomp_callback(
         Err(_) => return,
     };
 
+    if sys::is_session_lost(status) {
+        guard.lost = Some(status);
+        return;
+    }
     if status != K_OS_STATUS_NO_ERROR {
         guard.error = Some(format!(
             "VT decode callback: OSStatus {}",
@@ -551,37 +642,34 @@ fn create_vt_session(
 
 /// Submit one access unit (NAL units re-framed with 4-byte lengths) to a
 /// VT session. `fmt_desc` must be the format description the session was
-/// created with. `stamp` is the CMTime the frame comes back with.
+/// created with, or one it accepted since. `stamp` is the CMTime the
+/// frame comes back with. Returns the decode call's own status.
 fn submit_access_unit(
     vt: &sys::Vtable,
     session: sys::VTDecompressionSessionRef,
     fmt_desc: sys::CMVideoFormatDescriptionRef,
     nal_units: &[&[u8]],
     stamp: CMTime,
-) -> Result<()> {
-    if nal_units.is_empty() {
-        return Ok(());
-    }
-
-    // Build the length-prefixed payload (4-byte big-endian length per
-    // NAL, matching the `NALUnitHeaderLength` of 4 the format
-    // description was created with).
-    let mut avcc: Vec<u8> = Vec::new();
-    for nal in nal_units {
-        let len = nal.len() as u32;
-        avcc.extend_from_slice(&len.to_be_bytes());
-        avcc.extend_from_slice(nal);
-    }
-    let avcc_len = avcc.len();
-
-    // Hand CoreMedia a malloc'd copy with the default block allocator so
-    // the block buffer owns (and frees) the bytes.
+) -> Result<sys::OSStatus> {
+    // The length-prefixed payload (4-byte big-endian length per NAL,
+    // matching the `NALUnitHeaderLength` of 4 the format description was
+    // created with), written straight into the malloc'd block CoreMedia
+    // takes over: the default block allocator frees it.
+    let avcc_len: usize = nal_units.iter().map(|nal| 4 + nal.len()).sum();
+    // SAFETY: `ptr` holds `avcc_len` bytes, exactly the sum of the pieces
+    // copied, which cannot overlap a fresh allocation.
     let data_copy = unsafe {
         let ptr = libc_malloc(avcc_len);
         if ptr.is_null() {
             return Err(Error::other("malloc for CMBlockBuffer data failed"));
         }
-        std::ptr::copy_nonoverlapping(avcc.as_ptr(), ptr as *mut u8, avcc_len);
+        let mut at = ptr as *mut u8;
+        for nal in nal_units {
+            let len = (nal.len() as u32).to_be_bytes();
+            std::ptr::copy_nonoverlapping(len.as_ptr(), at, 4);
+            std::ptr::copy_nonoverlapping(nal.as_ptr(), at.add(4), nal.len());
+            at = at.add(4 + nal.len());
+        }
         ptr
     };
 
@@ -647,11 +735,7 @@ fn submit_access_unit(
 
     unsafe { (vt.cf_release)(sample_buf) };
 
-    if dec_status != K_OS_STATUS_NO_ERROR {
-        return Err(vt_error("VTDecompressionSessionDecodeFrame", dec_status));
-    }
-
-    Ok(())
+    Ok(dec_status)
 }
 
 // Minimal libc shim — just malloc/free.
@@ -693,6 +777,18 @@ struct Held {
     seq: i64,
     frame: VideoFrame,
     shape: Shape,
+}
+
+/// What a picture's slice header says about its place in display order.
+struct PictureOrder {
+    /// Picture order count within the coded video sequence.
+    count: i64,
+    /// The picture starts a new coded video sequence.
+    starts_sequence: bool,
+    /// Reorder depth of its SPS, and whether the stream states it (as
+    /// opposed to the upper bound of the level).
+    depth: usize,
+    depth_is_exact: bool,
 }
 
 /// Parsed parameter sets and order-count history of one codec.
@@ -757,23 +853,49 @@ impl OrderState {
         }
     }
 
-    /// Order count of the picture whose first VCL NAL unit is `vcl`,
-    /// whether it starts a new coded video sequence, and the reorder
-    /// depth of its SPS. `None` when the slice header cannot be read.
-    fn picture(&mut self, vcl: &[u8]) -> Option<(i64, bool, usize)> {
+    /// The id of the SPS the picture starting with `vcl` refers to.
+    fn sps_id(&self, vcl: &[u8]) -> Option<u32> {
+        match self {
+            OrderState::H264 { sps, pps, .. } => h264_slice_info(vcl, sps, pps).map(|i| i.sps_id),
+            OrderState::Hevc { sps, pps, .. } => hevc_slice_info(vcl, sps, pps).map(|i| i.sps_id),
+        }
+    }
+
+    /// Place of the picture whose first VCL NAL unit is `vcl`. `None`
+    /// when the slice header cannot be read.
+    fn picture(&mut self, vcl: &[u8]) -> Option<PictureOrder> {
         match self {
             OrderState::H264 { sps, pps, poc } => {
                 let info = h264_slice_info(vcl, sps, pps)?;
                 let s = sps.get(&info.sps_id)?;
-                let count = poc.next(s, &info);
-                Some((count, info.idr, s.reorder_depth()))
+                Some(PictureOrder {
+                    count: poc.next(s, &info),
+                    starts_sequence: info.idr,
+                    depth: s.reorder_depth(),
+                    depth_is_exact: s.reorder_depth_is_exact(),
+                })
             }
             OrderState::Hevc { sps, pps, poc } => {
                 let info = hevc_slice_info(vcl, sps, pps)?;
                 let s = sps.get(&info.sps_id)?;
-                let (count, starts) = poc.next(s, &info);
-                Some((count, starts, s.reorder_depth()))
+                let (count, starts_sequence) = poc.next(s, &info);
+                Some(PictureOrder {
+                    count,
+                    starts_sequence,
+                    depth: s.reorder_depth(),
+                    depth_is_exact: true,
+                })
             }
+        }
+    }
+
+    /// `true` for a picture that is not to be output because what it
+    /// refers to is missing: an H.265 RASL picture (types 8 / 9) of an
+    /// IRAP picture decoding started at (§8.3.3).
+    fn is_skipped(&self, nal_type: u8) -> bool {
+        match self {
+            OrderState::H264 { .. } => false,
+            OrderState::Hevc { poc, .. } => matches!(nal_type, 8 | 9) && poc.skip_rasl,
         }
     }
 
@@ -877,8 +999,12 @@ pub struct NalVtDecoder {
     held: Vec<Held>,
     /// Current coded-video-sequence number.
     period: u64,
-    /// Reorder depth of the active SPS.
+    /// Reorder depth of the active SPS, and whether the stream states it.
     depth: usize,
+    depth_is_exact: bool,
+    /// A session was lost: pictures up to the next random-access point
+    /// refer to ones only it had, and are passed over.
+    resync: bool,
     /// Latest packet `dts`, once the container has shown a real decode
     /// timeline (`dts < pts` on some packet) — a held picture whose
     /// `pts` is at or before it is due.
@@ -930,6 +1056,8 @@ impl NalVtDecoder {
             held: Vec::new(),
             period: 0,
             depth: 16,
+            depth_is_exact: false,
+            resync: false,
             latest_dts: None,
             dts_timeline: false,
             next_seq: 0,
@@ -1001,57 +1129,87 @@ impl NalVtDecoder {
         );
     }
 
-    fn ensure_session(&mut self) -> Result<()> {
-        if !self.params.is_complete() {
-            return Ok(());
-        }
-        if !self.session.is_null() {
-            if self.session_params.sets == self.params.sets {
-                return Ok(());
-            }
-            // Parameter sets changed: drain the old session, then rebuild.
-            self.teardown_session(true);
-        }
-        self.negotiate_target()?;
-
-        let vt = sys::vtable().map_err(|e| Error::unsupported(format!("videotoolbox: {e}")))?;
-
+    /// The format description of the active parameter sets (owned by the
+    /// caller).
+    fn create_format_description(
+        &self,
+        vt: &sys::Vtable,
+    ) -> Result<sys::CMVideoFormatDescriptionRef> {
         let all: Vec<&Vec<u8>> = self.params.sets.iter().flatten().collect();
         let param_ptrs: Vec<*const u8> = all.iter().map(|v| v.as_ptr()).collect();
         let param_sizes: Vec<usize> = all.iter().map(|v| v.len()).collect();
 
         let mut fmt_desc: sys::CMVideoFormatDescriptionRef = std::ptr::null_mut();
-        let st = match self.codec {
-            NalCodec::H264 => unsafe {
-                (vt.cm_fmt_from_h264_params)(
-                    std::ptr::null_mut(),
-                    param_ptrs.len(),
-                    param_ptrs.as_ptr(),
-                    param_sizes.as_ptr(),
-                    4,
-                    &mut fmt_desc,
-                )
-            },
-            NalCodec::Hevc => unsafe {
-                (vt.cm_fmt_from_hevc_params)(
-                    std::ptr::null_mut(),
-                    param_ptrs.len(),
-                    param_ptrs.as_ptr(),
-                    param_sizes.as_ptr(),
-                    4,
-                    std::ptr::null_mut(),
-                    &mut fmt_desc,
-                )
-            },
+        let (call, st) = match self.codec {
+            NalCodec::H264 => (
+                "CMVideoFormatDescriptionCreateFromH264ParameterSets",
+                unsafe {
+                    (vt.cm_fmt_from_h264_params)(
+                        std::ptr::null_mut(),
+                        param_ptrs.len(),
+                        param_ptrs.as_ptr(),
+                        param_sizes.as_ptr(),
+                        4,
+                        &mut fmt_desc,
+                    )
+                },
+            ),
+            NalCodec::Hevc => (
+                "CMVideoFormatDescriptionCreateFromHEVCParameterSets",
+                unsafe {
+                    (vt.cm_fmt_from_hevc_params)(
+                        std::ptr::null_mut(),
+                        param_ptrs.len(),
+                        param_ptrs.as_ptr(),
+                        param_sizes.as_ptr(),
+                        4,
+                        std::ptr::null_mut(),
+                        &mut fmt_desc,
+                    )
+                },
+            ),
         };
         if st != K_OS_STATUS_NO_ERROR {
-            return Err(vt_error(
-                match self.codec {
-                    NalCodec::H264 => "CMVideoFormatDescriptionCreateFromH264ParameterSets",
-                    NalCodec::Hevc => "CMVideoFormatDescriptionCreateFromHEVCParameterSets",
-                },
-                st,
-            ));
+            return Err(vt_error(call, st));
+        }
+        Ok(fmt_desc)
+    }
+
+    /// Have a session that decodes with the active parameter sets.
+    fn ensure_session(&mut self) -> Result<()> {
+        if !self.params.is_complete() {
+            return Ok(());
+        }
+        let live = !self.session.is_null();
+        if live && self.session_params.sets == self.params.sets {
+            return Ok(());
+        }
+        let vt = sys::vtable().map_err(|e| Error::unsupported(format!("videotoolbox: {e}")))?;
+        let fmt_desc = self.create_format_description(vt)?;
+        if live {
+            // Pictures of the old sets leave under the old description.
+            unsafe { (vt.vt_decomp_wait)(self.session) };
+            self.pull_frames();
+        }
+        let request_before = self.request;
+        if let Err(e) = self.negotiate_target() {
+            unsafe { (vt.cf_release)(fmt_desc) };
+            return Err(e);
+        }
+        if live {
+            // The decoder can often take new sets in its stride. Keeping
+            // the session matters beyond its cost: a PPS may arrive in
+            // the middle of a sequence, and a new session would not have
+            // the pictures the next one refers to.
+            let accepted = self.request == request_before
+                && unsafe { (vt.vt_decomp_can_accept)(self.session, fmt_desc) } != 0;
+            if accepted {
+                unsafe { (vt.cf_release)(self.fmt_desc) };
+                self.fmt_desc = fmt_desc;
+                self.session_params = self.params.clone();
+                return Ok(());
+            }
+            self.teardown_session();
         }
 
         let request = self.request.unwrap_or(pixbuf::FOURCC_420V);
@@ -1073,17 +1231,38 @@ impl NalVtDecoder {
         Ok(())
     }
 
-    /// Invalidate and release the live session (after draining its
-    /// outstanding pictures when `drain`).
-    fn teardown_session(&mut self, drain: bool) {
+    /// Decode one access unit on the live session. Returns the status of
+    /// the call, or the one its callback got when that says the session
+    /// is lost; other callback errors stay with [`Self::take_error`].
+    fn decode_unit(&mut self, nals: &[&[u8]], info: Submitted) -> Result<sys::OSStatus> {
+        let vt = sys::vtable().map_err(|e| Error::unsupported(format!("videotoolbox: {e}")))?;
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.pending.insert(seq, info);
+        // Forget stamps VideoToolbox never answered (dropped pictures).
+        if self.pending.len() > 64 {
+            let floor = seq - 64;
+            self.pending.retain(|&k, _| k > floor);
+        }
+        let status = submit_access_unit(
+            vt,
+            self.session,
+            self.fmt_desc,
+            nals,
+            CMTime::make(seq, SEQ_TIMESCALE),
+        )?;
+        let lost = self.state.lock().ok().and_then(|mut g| g.lost.take());
+        Ok(lost.unwrap_or(status))
+    }
+
+    /// Invalidate and release the live session. Decoding is synchronous,
+    /// so its pictures are already with the callback state.
+    fn teardown_session(&mut self) {
         if self.session.is_null() {
             return;
         }
         if let Ok(vt) = sys::vtable() {
             unsafe {
-                if drain {
-                    (vt.vt_decomp_wait)(self.session);
-                }
                 // Per VTDecompressionSession.h: invalidate to tear it
                 // down, then CFRelease the object reference (a session
                 // is a CF object; invalidating alone leaks it).
@@ -1096,9 +1275,6 @@ impl NalVtDecoder {
         }
         self.session = std::ptr::null_mut();
         self.fmt_desc = std::ptr::null_mut();
-        if drain {
-            self.pull_frames();
-        }
     }
 
     /// Move the callback's pictures into the hold buffer (converted into
@@ -1159,9 +1335,12 @@ impl NalVtDecoder {
     }
 
     /// Release held pictures that are due: those of an earlier coded
-    /// video sequence, those beyond the reorder depth, and (when the
-    /// container has a decode timeline) those presented at or before the
-    /// latest decode time.
+    /// video sequence, those beyond the reorder depth, and those the
+    /// container's decode timeline proves due: presented at or before
+    /// the latest decode time. That last rule cuts the delay when the
+    /// depth is only the bound of the level; it is not used when the
+    /// stream states its depth, because it relies on `pts >= dts`, which
+    /// files with signed composition offsets do not keep.
     fn release_due(&mut self) {
         while self.held.first().is_some_and(|h| h.period < self.period) {
             self.release(1);
@@ -1170,7 +1349,8 @@ impl NalVtDecoder {
             let n = self.held.len() - self.depth;
             self.release(n);
         }
-        if let (true, Some(dts)) = (self.dts_timeline, self.latest_dts) {
+        if let (true, false, Some(dts)) = (self.dts_timeline, self.depth_is_exact, self.latest_dts)
+        {
             while self
                 .held
                 .first()
@@ -1211,7 +1391,7 @@ impl NalVtDecoder {
 
 impl Drop for NalVtDecoder {
     fn drop(&mut self) {
-        self.teardown_session(false);
+        self.teardown_session();
     }
 }
 
@@ -1234,19 +1414,20 @@ impl Decoder for NalVtDecoder {
             self.latest_dts = Some(dts);
         }
 
-        let nals = packet_nals(&packet.data, self.params.length_size);
+        let mut nals = packet_nals(&packet.data, self.params.length_size);
+        nals.retain(|nal| self.codec.is_base_layer(nal));
         let units = split_access_units(self.codec, &nals);
 
         for (idx, unit) in units.iter().enumerate() {
             let mut vcl: Vec<&[u8]> = Vec::with_capacity(unit.len());
-            let mut first_vcl: Option<&[u8]> = None;
+            let mut first_vcl: Option<(u8, &[u8])> = None;
             for &nal in unit {
                 let Some(t) = self.codec.nal_type(nal) else {
                     continue;
                 };
                 match self.codec.param_set_slot(t) {
                     Some(slot) => {
-                        self.params.file(slot, nal);
+                        self.params.file(self.codec, slot, nal);
                         self.order.file(slot, nal);
                     }
                     None => {
@@ -1254,61 +1435,73 @@ impl Decoder for NalVtDecoder {
                             self.order.end_of_sequence();
                         }
                         if self.codec.is_vcl(t) && first_vcl.is_none() {
-                            first_vcl = Some(nal);
+                            first_vcl = Some((t, nal));
                         }
                         vcl.push(nal);
                     }
                 }
             }
-            let Some(first_vcl) = first_vcl else {
+            let Some((first_type, first_vcl)) = first_vcl else {
                 // No coded picture here (parameter sets / SEI / AUD only).
                 continue;
             };
+            let random_access = self.codec.is_random_access(unit);
+            if self.resync && random_access {
+                // Decoding starts over here, as at the head of a stream.
+                self.order.end_of_sequence();
+            }
+
+            // Order count and sequence bookkeeping, for skipped pictures
+            // too: later ones count from them.
+            if let Some(id) = self.order.sps_id(first_vcl) {
+                self.params.activate_sps(self.codec, id);
+            }
+            let poc = self.order.picture(first_vcl).map(|p| {
+                if p.starts_sequence {
+                    self.period += 1;
+                }
+                (self.depth, self.depth_is_exact) = (p.depth, p.depth_is_exact);
+                p.count
+            });
+            if (self.resync && !random_access) || self.order.is_skipped(first_type) {
+                continue;
+            }
+
             // (Re)build the session on first use and on parameter-set change.
             self.ensure_session()?;
             if self.session.is_null() {
                 // VCL data before any parameter set: nothing to decode with.
                 continue;
             }
-            let vt = sys::vtable().map_err(|e| Error::unsupported(format!("videotoolbox: {e}")))?;
-
-            // Order count and sequence bookkeeping before submission.
-            let poc = match self.order.picture(first_vcl) {
-                Some((count, starts_sequence, depth)) => {
-                    if starts_sequence {
-                        self.period += 1;
-                    }
-                    self.depth = depth;
-                    Some(count)
-                }
-                None => None,
+            let info = Submitted {
+                period: self.period,
+                poc,
+                // Only the first access unit of a packet carries the
+                // packet's PTS; further pictures in the same packet
+                // (Annex-B streams handed over in bulk) have none.
+                pts: if idx == 0 { packet.pts } else { None },
             };
-            // Only the first access unit of a packet carries the packet's
-            // PTS; further pictures in the same packet (Annex-B streams
-            // handed over in bulk) have none.
-            let pts = if idx == 0 { packet.pts } else { None };
-            let seq = self.next_seq;
-            self.next_seq += 1;
-            self.pending.insert(
-                seq,
-                Submitted {
-                    period: self.period,
-                    poc,
-                    pts,
-                },
-            );
-            // Forget stamps VideoToolbox never answered (dropped pictures).
-            if self.pending.len() > 64 {
-                let floor = seq - 64;
-                self.pending.retain(|&k, _| k > floor);
+            let mut status = self.decode_unit(&vcl, info)?;
+            if sys::is_session_lost(status) {
+                // The system took the session away (sleep, a decoder
+                // service restart). A picture decoding can start at gets
+                // a new one right now; any other waits for the next that
+                // does, and this error tells why there is a gap.
+                self.teardown_session();
+                self.resync = true;
+                if random_access {
+                    self.ensure_session()?;
+                    status = self.decode_unit(&vcl, info)?;
+                }
             }
-            submit_access_unit(
-                vt,
-                self.session,
-                self.fmt_desc,
-                &vcl,
-                CMTime::make(seq, SEQ_TIMESCALE),
-            )?;
+            if status != K_OS_STATUS_NO_ERROR {
+                if sys::is_session_lost(status) {
+                    self.teardown_session();
+                }
+                self.pull_frames();
+                return Err(vt_error("VTDecompressionSessionDecodeFrame", status));
+            }
+            self.resync = false;
         }
 
         self.pull_frames();

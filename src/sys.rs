@@ -217,6 +217,12 @@ pub type FnVTDecompressionSessionCreate = unsafe extern "C" fn(
     decomp_session_out: *mut VTDecompressionSessionRef,
 ) -> OSStatus;
 
+/// `VTDecompressionSessionCanAcceptFormatDescription` → `Boolean`.
+pub type FnVTDecompressionSessionCanAcceptFormatDescription = unsafe extern "C" fn(
+    session: VTDecompressionSessionRef,
+    new_format_desc: CMFormatDescriptionRef,
+) -> u8;
+
 pub type FnVTDecompressionSessionDecodeFrame = unsafe extern "C" fn(
     session: VTDecompressionSessionRef,
     sample_buffer: CMSampleBufferRef,
@@ -505,6 +511,7 @@ pub struct Framework {
 pub struct Vtable {
     // VT decode
     pub vt_decomp_create: FnVTDecompressionSessionCreate,
+    pub vt_decomp_can_accept: FnVTDecompressionSessionCanAcceptFormatDescription,
     pub vt_decomp_decode: FnVTDecompressionSessionDecodeFrame,
     pub vt_decomp_finish: FnVTDecompressionSessionFinishDelayedFrames,
     /// `VTDecompressionSessionWaitForAsynchronousFrames` — the barrier
@@ -666,6 +673,11 @@ fn load_vtable() -> Result<Vtable, String> {
             vt,
             "VTDecompressionSessionCreate",
             FnVTDecompressionSessionCreate
+        ),
+        vt_decomp_can_accept: sym!(
+            vt,
+            "VTDecompressionSessionCanAcceptFormatDescription",
+            FnVTDecompressionSessionCanAcceptFormatDescription
         ),
         vt_decomp_decode: sym!(
             vt,
@@ -1031,6 +1043,21 @@ pub fn os_status_name(status: OSStatus) -> Option<&'static str> {
         -6692 => "kCVReturnRetry",
         _ => return None,
     })
+}
+
+/// Whether `status` means the session itself is gone — invalidated by the
+/// system (sleep, a GPU or decoder-service restart), not refused over one
+/// picture. Nothing sent to it afterwards can succeed.
+pub fn is_session_lost(status: OSStatus) -> bool {
+    matches!(
+        os_status_name(status),
+        Some(
+            "kVTInvalidSessionErr"
+                | "kVTVideoDecoderMalfunctionErr"
+                | "kVTVideoDecoderRemovedErr"
+                | "kVTSessionMalfunctionErr"
+        )
+    )
 }
 
 /// Render an `OSStatus` / `CVReturn` for error messages: the numeric
