@@ -928,6 +928,9 @@ fn open(_path: &str) -> Result<Library, String> {
 /// this host" rather than "the bridge misused the API" — the registry's
 /// software-fallback path wants to treat these as `Unsupported`.
 pub const K_VT_PROPERTY_NOT_SUPPORTED_ERR: OSStatus = -12900;
+/// `codecBadDataErr`, the QuickTime-era status the MPEG-4 Part 2 decoder
+/// answers with when it does not take the stream's headers.
+pub const K_CODEC_BAD_DATA_ERR: OSStatus = -8969;
 pub const K_VT_PARAMETER_ERR: OSStatus = -12902;
 pub const K_VT_PIXEL_TRANSFER_NOT_SUPPORTED_ERR: OSStatus = -12905;
 pub const K_VT_COULD_NOT_FIND_VIDEO_DECODER_ERR: OSStatus = -12906;
@@ -993,6 +996,8 @@ pub fn os_status_name(status: OSStatus) -> Option<&'static str> {
         -19510 => "kVTCouldNotFindExtensionErr",
         -19511 => "kVTExtensionConflictErr",
         -19512 => "kVTVideoEncoderAutoWhiteBalanceNotLockedErr",
+        // MacErrors.h
+        -8969 => "codecBadDataErr",
         // CoreMedia/CMBlockBuffer.h
         -12700 => "kCMBlockBufferStructureAllocationFailedErr",
         -12701 => "kCMBlockBufferBlockAllocationFailedErr",

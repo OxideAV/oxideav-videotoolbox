@@ -119,7 +119,7 @@ Users who want to force the pure-Rust path globally can pass `--no-hwaccel` to t
 | JPEG (MJPEG) | hardware (4:2:0 + grey scans; others fall back) | hardware | wired (58–73 dB vs the pure-Rust decode) |
 | MPEG-2       | hardware          | — (no VT encoder) | wired (≈ 61 dB PSNR_Y, decode-only) |
 | VP9          | hardware (M1+)    | — (no VT encoder) | wired (decode-only)     |
-| MPEG-4 Pt 2  | hardware          | — (no VT encoder) | wired (decode-only, VOL→ESDS extension atoms, ≈ 72 dB PSNR_Y) |
+| MPEG-4 Pt 2  | hardware          | — (no VT encoder) | wired (decode-only, no B-VOPs, VOL→ESDS extension atoms, ≈ 72 dB PSNR_Y) |
 | AV1          | hardware (M3+) / VT-internal SW elsewhere | hardware (M3+) | decode wired (av1C extension-atom); encode roadmap |
 | VVC (H.266)  | hardware (M3+, macOS 26+) / VT-internal SW elsewhere | — (no VT VVC compression session yet) | decode wired (H.264 / HEVC path + vvcC extension-atom) |
 
@@ -290,6 +290,12 @@ Codecs whose elementary stream is not pre-framed get an in-codec
 
 Container-framed codecs (VP9, AV1) use `FrameSplit::Whole` — one
 demuxed `Packet` is one access unit.
+
+The system's MPEG-4 Part 2 decoder refuses some streams. On an M1 Max with
+macOS 27.2.1, `VTDecompressionSessionCreate` answered -8969 to one that
+announces the Advanced Simple Profile, which B-VOPs need, and took a
+Simple Profile one. That is reported as `Unsupported`, at construction when the
+container has the headers, so the pure-Rust decoder takes over.
 
 MPEG-4 Part 2 headers held by the container (`esds`
 DecoderSpecificInfo, Matroska CodecPrivate) are used when

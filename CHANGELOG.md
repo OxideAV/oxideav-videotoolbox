@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - VVC: display order, length-prefixed samples, the container's `vvcC` record
 - HEVC / VVC: an end of sequence takes effect at the next picture, not at the one it follows
 - MPEG-4 Part 2: use the headers the container holds; a new time code no longer re-creates the session
+- MPEG-4 Part 2 streams the system decoder refuses are reported as `Unsupported`, at construction when the container has the headers
 
 ## [0.0.7](https://github.com/OxideAV/oxideav-videotoolbox/compare/v0.0.6...v0.0.7) - 2026-12-13
 

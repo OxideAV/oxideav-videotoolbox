@@ -1752,7 +1752,7 @@ impl BlobDecoder {
             target,
             ColorSignal::unspecified(),
         );
-        Ok(Box::new(BlobDecoder {
+        let mut decoder = BlobDecoder {
             codec_id: CodecId::new(codec_id),
             codec_type,
             width,
@@ -1775,7 +1775,13 @@ impl BlobDecoder {
             flushed: false,
             hw_mode: params.options.get("hardware").and_then(parse_hardware_mode),
             shape,
-        }))
+        };
+        // With the headers at hand the system can refuse the stream now,
+        // while the caller can still pick another decoder.
+        if decoder.extradata.is_some() {
+            decoder.ensure_session()?;
+        }
+        Ok(Box::new(decoder))
     }
 
     fn ensure_session(&mut self) -> Result<()> {
@@ -1848,13 +1854,17 @@ impl BlobDecoder {
 
         if status != K_OS_STATUS_NO_ERROR {
             unsafe { (vt.cf_release)(fmt_desc) };
-            return Err(vt_error(
-                &format!(
-                    "VTDecompressionSessionCreate (codec 0x{:08x})",
-                    self.codec_type
-                ),
-                status,
-            ));
+            let call = format!(
+                "VTDecompressionSessionCreate (codec 0x{:08x})",
+                self.codec_type
+            );
+            // Nothing is decoded yet: what is "bad" is a kind of stream
+            // the decoder does not do, and another one may.
+            if status == sys::K_CODEC_BAD_DATA_ERR {
+                let status = sys::describe_os_status(status);
+                return Err(Error::unsupported(format!("{call}: OSStatus {status}")));
+            }
+            return Err(vt_error(&call, status));
         }
 
         self.session = session;

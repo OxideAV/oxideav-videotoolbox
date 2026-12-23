@@ -251,11 +251,10 @@ fn mpeg2_and_mpeg4_part2_sweep() {
             continue;
         }
         // Without and with B-pictures, whose decode order is not the
-        // display order the reference is in.
+        // display order the reference is in. VideoToolbox opens no
+        // session for the MPEG-4 stream that has them; `gate` takes the
+        // typed refusal, which sends the stream to the pure-Rust decoder.
         for b_pictures in ["0", "2"] {
-            if b_pictures == "2" && encoder != "mpeg2video" {
-                continue;
-            }
             let tag = format!("{encoder} -bf {b_pictures}");
             let Some(es) = produce(&ffmpeg, encoder, &["-bf", b_pictures, "-g", "6"], ext) else {
                 eprintln!("{tag}: producer failed");
