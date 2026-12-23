@@ -229,6 +229,12 @@ pub type FnVTDecompressionSessionFinishDelayedFrames =
 pub type FnVTDecompressionSessionInvalidate =
     unsafe extern "C" fn(session: VTDecompressionSessionRef);
 
+/// `VTRegisterSupplementalVideoDecoderIfAvailable(codecType)` — finds and
+/// registers a decoder the system has but does not register by default.
+/// Returns nothing: whether a decoder was found only shows in the next
+/// `VTDecompressionSessionCreate`.
+pub type FnVTRegisterSupplementalVideoDecoderIfAvailable = unsafe extern "C" fn(codec_type: u32);
+
 pub type FnVTCompressionSessionCreate = unsafe extern "C" fn(
     allocator: CFAllocatorRef,
     width: i32,
@@ -509,6 +515,9 @@ pub struct Vtable {
     /// that also finishes delayed (temporally re-ordered) frames.
     pub vt_decomp_wait: FnVTDecompressionSessionFinishDelayedFrames,
     pub vt_decomp_invalidate: FnVTDecompressionSessionInvalidate,
+    /// `None` on systems older than the function (macOS 11.0, iOS 26.2):
+    /// its absence must not take the other codecs down with it.
+    pub vt_register_supplemental_decoder: Option<FnVTRegisterSupplementalVideoDecoderIfAvailable>,
     // VT encode
     pub vt_comp_create: FnVTCompressionSessionCreate,
     pub vt_comp_encode: FnVTCompressionSessionEncodeFrame,
@@ -685,6 +694,19 @@ fn load_vtable() -> Result<Vtable, String> {
             "VTDecompressionSessionInvalidate",
             FnVTDecompressionSessionInvalidate
         ),
+        // The only optional symbol: resolved without `sym!`, whose `?`
+        // would fail the whole vtable on systems that predate it.
+        //
+        // SAFETY: the type is the C signature Apple documents for this
+        // name; the pointer may leave the `Symbol` borrow for the same
+        // reason as in `sym!`.
+        vt_register_supplemental_decoder: unsafe {
+            vt.get::<FnVTRegisterSupplementalVideoDecoderIfAvailable>(
+                "VTRegisterSupplementalVideoDecoderIfAvailable",
+            )
+            .ok()
+            .map(|s| s.into_inner())
+        },
         vt_comp_create: sym!(
             vt,
             "VTCompressionSessionCreate",

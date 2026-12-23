@@ -29,7 +29,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 
 use oxideav_core::{
     CodecId, CodecParameters, Decoder, Encoder, Error, Frame, Packet, PixelFormat, Result,
@@ -1422,6 +1422,41 @@ fn carries_mpeg4_vol(prefix: &[u8]) -> bool {
         .any(|w| w[0] == 0 && w[1] == 0 && w[2] == 1 && (0x20..=0x2F).contains(&w[3]))
 }
 
+// ─────────────────────────── Supplemental decoders ───────────────────────────
+
+/// Ask VideoToolbox to register its VP9 / AV1 decoder, once per codec and
+/// per process; a no-op for every other codec.
+///
+/// VideoToolbox does not register all the decoders a system has by
+/// default; a process has to ask for the others by codec type, see
+/// <https://developer.apple.com/documentation/videotoolbox/vtregistersupplementalvideodecoderifavailable(_:)>.
+/// Apple does not list the codecs concerned: VP9 and AV1 are here because
+/// session creation answers `kVTCouldNotFindVideoDecoderErr` for them.
+///
+/// `register` is `None` on systems that predate the function; nothing is
+/// lost there, session creation just fails as before and the registry
+/// falls back.
+fn register_supplemental_decoder(
+    register: Option<sys::FnVTRegisterSupplementalVideoDecoderIfAvailable>,
+    codec_type: u32,
+) {
+    static VP9: Once = Once::new();
+    static AV1: Once = Once::new();
+    let once = match codec_type {
+        K_CM_VIDEO_CODEC_TYPE_VP9 => &VP9,
+        K_CM_VIDEO_CODEC_TYPE_AV1 => &AV1,
+        _ => return,
+    };
+    if let Some(register) = register {
+        // `Once` also makes a concurrent decoder wait until the
+        // registration is over before it creates its own session.
+        //
+        // SAFETY: `register` has the documented C signature and takes the
+        // codec type by value; the vtable keeps VideoToolbox mapped.
+        once.call_once(|| unsafe { register(codec_type) });
+    }
+}
+
 // ─────────────────────────── Decoder ─────────────────────────────────────────
 
 /// Blob-style VTDecompressionSession decoder.
@@ -1659,6 +1694,10 @@ impl BlobDecoder {
             Some(mode) => unsafe { build_hw_spec_dict(vt, mode, false) },
             None => std::ptr::null_mut(),
         };
+
+        // Must come before the session is created, or VT does not find
+        // the VP9 / AV1 decoder.
+        register_supplemental_decoder(vt.vt_register_supplemental_decoder, self.codec_type);
 
         let mut session = std::ptr::null_mut();
         let status = unsafe {
@@ -3210,6 +3249,40 @@ mod tests {
         let expected = u32::from_be_bytes(*b"av01");
         assert_eq!(super::K_CM_VIDEO_CODEC_TYPE_AV1, expected);
         assert_eq!(super::K_CM_VIDEO_CODEC_TYPE_AV1, 0x6176_3031);
+    }
+
+    // ── Supplemental decoder registration ────────────────────────────────────
+
+    /// VP9 and AV1 are each registered exactly once, other codecs never,
+    /// and a system without the function is not an error (nor does it use
+    /// up the one registration). A stand-in replaces the VideoToolbox
+    /// function, so no framework is involved.
+    #[test]
+    fn supplemental_decoders_registered_once_per_codec() {
+        use std::sync::Mutex;
+        static CALLS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        unsafe extern "C" fn record(codec_type: u32) {
+            CALLS.lock().unwrap().push(codec_type);
+        }
+
+        let all = [
+            super::K_CM_VIDEO_CODEC_TYPE_JPEG,
+            super::K_CM_VIDEO_CODEC_TYPE_VP9,
+            super::K_CM_VIDEO_CODEC_TYPE_MPEG2_VIDEO,
+            super::K_CM_VIDEO_CODEC_TYPE_AV1,
+        ];
+        for register in [None, Some(record as _), Some(record as _)] {
+            for codec_type in all {
+                super::register_supplemental_decoder(register, codec_type);
+            }
+        }
+        assert_eq!(
+            *CALLS.lock().unwrap(),
+            [
+                super::K_CM_VIDEO_CODEC_TYPE_VP9,
+                super::K_CM_VIDEO_CODEC_TYPE_AV1
+            ]
+        );
     }
 
     // ── ProRes profile selection (round 9) ────────────────────────────────

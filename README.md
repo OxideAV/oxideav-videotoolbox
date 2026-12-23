@@ -115,6 +115,8 @@ Users who want to force the pure-Rust path globally can pass `--no-hwaccel` to t
 | AV1          | hardware (M3+) / VT-internal SW elsewhere | hardware (M3+) | decode wired (av1C extension-atom); encode roadmap |
 | VVC (H.266)  | hardware (M3+, macOS 26+) / VT-internal SW elsewhere | — (no VT VVC compression session yet) | decode wired (Annex-B splitter + vvcC extension-atom) |
 
+VideoToolbox does not register every decoder it ships by default, so the bridge calls [`VTRegisterSupplementalVideoDecoderIfAvailable`](https://developer.apple.com/documentation/videotoolbox/vtregistersupplementalvideodecoderifavailable(_:)) (macOS 11.0+, iOS 26.2+; skipped on older systems) before it creates its first VP9 or AV1 session.
+
 ## Encoder knobs
 
 Encoders accept four optional knobs threaded through `CodecParameters`:

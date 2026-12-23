@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- VP9 / AV1 decode: register the system's supplemental decoder before creating the session, which otherwise fails with `kVTCouldNotFindVideoDecoderErr`
+
 ## [0.0.7](https://github.com/OxideAV/oxideav-videotoolbox/compare/v0.0.6...v0.0.7) - 2026-12-13
 
 ### Other
