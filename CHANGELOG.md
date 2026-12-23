@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Register HEVC as `h265` and MPEG-4 Part 2 as `mpeg4video`, the ids files arrive with
+- VP9 and AV1 sessions get a configuration record CoreMedia can read; undeclared 10-bit streams are labelled as such
+- Decoders report the stream's colour signal and return full-range streams as coded
+- A session the system took away is replaced at the next picture decoding can start at
+- Every H.264 / HEVC parameter set stays available; RASL pictures without their references are passed over
+- MPEG-2 B-pictures come out in display order
 - H.264 pictures after a `memory_management_control_operation` 5 come out in display order
 - H.264 frames coded as two fields are submitted and returned as one frame
 - VVC: display order, length-prefixed samples, the container's `vvcC` record
