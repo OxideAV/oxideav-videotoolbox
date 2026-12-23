@@ -190,6 +190,8 @@ pub const K_CV_PIXEL_FORMAT_420_YPCBCRi8_BI_PLANAR_VIDEO_RANGE: u32 = 0x34323076
 pub const K_CV_PIXEL_FORMAT_420_YPCBCRi8_BI_PLANAR_FULL_RANGE: u32 = 0x34323066; // '420f'
 
 // kCVPixelBufferLockFlags_ReadOnly = 1
+/// Pass the same flags to `CVPixelBufferLockBaseAddress` and to the
+/// matching `CVPixelBufferUnlockBaseAddress`.
 pub const K_CV_PIXEL_BUFFER_LOCK_FLAGS_READ_ONLY: u64 = 1;
 
 /// `VTDecodeFrameFlags` (platform SDK `VideoToolbox/VTErrors.h`):

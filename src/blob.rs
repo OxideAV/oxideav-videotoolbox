@@ -31,6 +31,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
+use oxideav_bitstream::vp9::Vp9UncompressedHeader;
 use oxideav_core::{
     CodecId, CodecParameters, Decoder, Encoder, Error, Frame, Packet, PixelFormat, Result,
     TimeBase, VideoFrame,
@@ -41,6 +42,7 @@ use crate::encoder::{
     parse_constant_bit_rate, parse_data_rate_limits, parse_hardware_mode, parse_keyframe_interval,
     parse_keyframe_interval_duration, resolve_expected_frame_rate, vt_error,
 };
+use crate::nalparse::layout_label;
 use crate::pixbuf;
 use crate::shape::{Shape, ShapeTracker};
 use crate::sys::{
@@ -55,6 +57,13 @@ unsafe fn libc_malloc(size: usize) -> *mut c_void {
         fn malloc(size: usize) -> *mut c_void;
     }
     unsafe { malloc(size) }
+}
+
+unsafe fn libc_free(ptr: *mut c_void) {
+    unsafe extern "C" {
+        fn free(ptr: *mut c_void);
+    }
+    unsafe { free(ptr) }
 }
 
 // ─────────────────────────── Callback state (decode) ─────────────────────────
@@ -122,7 +131,7 @@ unsafe extern "C" fn dec_callback(
 
     let frame = unsafe { pixbuf::pixel_buffer_to_frame(vt, image_buffer) };
 
-    unsafe { (vt.cv_pb_unlock)(image_buffer, 0) };
+    unsafe { (vt.cv_pb_unlock)(image_buffer, K_CV_PIXEL_BUFFER_LOCK_FLAGS_READ_ONLY) };
 
     match frame {
         Ok((mut f, label, dims)) => {
@@ -585,6 +594,23 @@ pub struct Av1SeqHeaderFields {
     pub chroma_sample_position: u8,
 }
 
+impl From<&oxideav_bitstream::av1::Av1SequenceHeader> for Av1SeqHeaderFields {
+    fn from(s: &oxideav_bitstream::av1::Av1SequenceHeader) -> Self {
+        let c = &s.color_config;
+        Av1SeqHeaderFields {
+            seq_profile: s.seq_profile,
+            seq_level_idx_0: s.seq_level_idx_0,
+            seq_tier_0: s.seq_tier_0.into(),
+            high_bitdepth: (c.bit_depth > 8).into(),
+            twelve_bit: (c.bit_depth == 12).into(),
+            monochrome: c.monochrome.into(),
+            chroma_subsampling_x: c.subsampling_x.into(),
+            chroma_subsampling_y: c.subsampling_y.into(),
+            chroma_sample_position: c.chroma_sample_position,
+        }
+    }
+}
+
 impl Av1SeqHeaderFields {
     /// Conservative defaults used when the Sequence Header OBU payload
     /// can't be fully parsed: 8-bit 4:2:0 main-profile colour layout. The
@@ -913,7 +939,14 @@ pub fn build_av1c_config_record(sequence_header_obu: &[u8]) -> Vec<u8> {
     // configOBUs field always carries the OBU verbatim so consumers can
     // re-derive everything.
     let fields = sequence_header_payload(sequence_header_obu)
-        .map(parse_av1_seq_header_fields)
+        .map(
+            |payload| match oxideav_bitstream::av1::parse_sequence_header(payload) {
+                Ok(s) => Av1SeqHeaderFields::from(&s),
+                // Outside the shared parser's envelope (several
+                // operating points): the local walk gets what it can.
+                Err(_) => parse_av1_seq_header_fields(payload),
+            },
+        )
         .unwrap_or_else(Av1SeqHeaderFields::defaults);
 
     let mut out = Vec::with_capacity(4 + sequence_header_obu.len());
@@ -1366,6 +1399,18 @@ pub fn split_vvc_access_units(buf: &[u8]) -> Vec<&[u8]> {
 struct CodedConfig {
     size: (usize, usize),
     atom: Option<(&'static str, Vec<u8>)>,
+    /// Sample layout, for the codecs whose header states it.
+    layout: Option<PixelFormat>,
+}
+
+impl CodedConfig {
+    fn sized(size: (usize, usize)) -> Self {
+        CodedConfig {
+            size,
+            atom: None,
+            layout: None,
+        }
+    }
 }
 
 /// VVC `SPS_NUT` (H.266 Table 5).
@@ -1384,14 +1429,77 @@ pub fn jpeg_sof_size(data: &[u8]) -> Option<(usize, usize)> {
     (x > 0 && y > 0).then_some((x, y))
 }
 
-/// Frame size of a VP9 key frame (uncompressed header §6.2, read with
+/// Uncompressed header of a VP9 key frame (§6.2, read with
 /// `oxideav-bitstream`); the first frame of a superframe (Annex B) is
 /// the one inspected. `None` for inter / intra-only frames.
-fn vp9_key_frame_size(chunk: &[u8]) -> Option<(usize, usize)> {
+fn vp9_key_frame_header(chunk: &[u8]) -> Option<Vp9UncompressedHeader> {
     let frame = *oxideav_bitstream::vp9::frame::split_superframe(chunk).first()?;
     let h = oxideav_bitstream::vp9::parse_uncompressed_header(frame).ok()?;
-    (h.frame_type == 0 && !h.show_existing_frame)
-        .then_some((h.frame_width as usize, h.frame_height as usize))
+    (h.frame_type == 0 && !h.show_existing_frame).then_some(h)
+}
+
+/// VP9 `color_space` (§7.2.2) as an H.273 matrix-coefficients code
+/// point.
+fn vp9_matrix(color_space: u8) -> u8 {
+    match color_space {
+        1 => 5, // CS_BT_601
+        2 => 1, // CS_BT_709
+        3 => 6, // CS_SMPTE_170
+        4 => 7, // CS_SMPTE_240
+        5 => 9, // CS_BT_2020
+        7 => 0, // CS_RGB
+        _ => 2,
+    }
+}
+
+/// `vp09` level (× 10) whose `MaxLumaPictureSize` and maximum dimension
+/// (VP9 Annex A) fit a `width × height` picture. The sample rate is not
+/// known here, so this is the lowest candidate.
+fn vp9_level(width: u32, height: u32) -> u8 {
+    const LEVELS: [(u8, u32, u32); 9] = [
+        (10, 36_864, 512),
+        (11, 73_728, 768),
+        (20, 122_880, 960),
+        (21, 245_760, 1344),
+        (30, 552_960, 2048),
+        (31, 983_040, 2752),
+        (40, 2_228_224, 4160),
+        (50, 8_912_896, 8384),
+        (60, 35_651_584, 16_832),
+    ];
+    let area = u64::from(width) * u64::from(height);
+    LEVELS
+        .iter()
+        .find(|&&(_, size, side)| area <= u64::from(size) && width.max(height) <= side)
+        .map_or(62, |&(level, ..)| level)
+}
+
+/// `vpcC` box body for the stream a key frame opens: the FullBox
+/// version / flags word, then the `VPCodecConfigurationRecord` of the
+/// VP Codec ISO Media File Format Binding — profile, level,
+/// `bitDepth(4) chromaSubsampling(3) videoFullRangeFlag(1)`, the three
+/// H.273 code points, and an empty initialisation-data field.
+fn build_vpcc_record(h: &Vp9UncompressedHeader) -> Vec<u8> {
+    // 4:2:0 is "vertical" (0) siting, the VP9 default.
+    let subsampling = match (h.subsampling_x, h.subsampling_y) {
+        (true, true) => 0,
+        (true, false) => 2,
+        _ => 3,
+    };
+    vec![
+        1,
+        0,
+        0,
+        0,
+        h.profile,
+        vp9_level(h.frame_width, h.frame_height),
+        (h.bit_depth << 4) | (subsampling << 1) | u8::from(h.color_range),
+        2, // colourPrimaries: VP9 does not signal them
+        2, // transferCharacteristics: likewise
+        vp9_matrix(h.color_space),
+        0,
+        0,
+    ]
 }
 
 /// Coded picture size of the MPEG-2 sequence header in `unit` (ISO/IEC
@@ -1550,48 +1658,40 @@ impl BlobDecoder {
         let vt = sys::vtable().map_err(|e| Error::unsupported(format!("videotoolbox: {e}")))?;
 
         // Build the optional extensions dictionary. When `extradata` is
-        // present (MPEG-4 Part 2 ESDS or AV1 av1C after the first packet has
-        // been seen), wrap the bytes in
+        // present (the MPEG-4 Part 2 ESDS, the VP9 vpcC, the AV1 av1C or
+        // the VVC vvcC, taken from the first packet), wrap the bytes in
         // `kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms =
         // { atom_key: CFData }`. Otherwise pass NULL — the blob path
-        // `(codec_type, width, height)` covers JPEG / ProRes / MPEG-2 / VP9.
-        let mut extensions: sys::CFDictionaryRef = std::ptr::null_mut();
-        let mut ext_inner_dict: sys::CFDictionaryRef = std::ptr::null_mut();
-        let mut ext_inner_key: sys::CFStringRef = std::ptr::null_mut();
-        let mut ext_inner_val: sys::CFDataRef = std::ptr::null_mut();
-        let mut ext_outer_key: sys::CFStringRef = std::ptr::null_mut();
-        if let Some((atom_key, atom_bytes)) = &self.extradata {
-            unsafe {
-                ext_inner_val = sys::cf_data(vt, atom_bytes);
-                ext_inner_key = sys::cf_string(vt, atom_key);
-                let inner_keys: [*const c_void; 1] = [ext_inner_key as *const c_void];
-                let inner_vals: [*const c_void; 1] = [ext_inner_val as *const c_void];
-                ext_inner_dict = (vt.cf_dict_create)(
-                    std::ptr::null_mut(),
-                    inner_keys.as_ptr(),
-                    inner_vals.as_ptr(),
-                    1,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                );
-                ext_outer_key = sys::cf_string(vt, "SampleDescriptionExtensionAtoms");
-                let outer_keys: [*const c_void; 1] = [ext_outer_key as *const c_void];
-                let outer_vals: [*const c_void; 1] = [ext_inner_dict as *const c_void];
-                extensions = (vt.cf_dict_create)(
-                    std::ptr::null_mut(),
-                    outer_keys.as_ptr(),
-                    outer_vals.as_ptr(),
-                    1,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                );
-            }
-        }
+        // `(codec_type, width, height)` covers JPEG / ProRes / MPEG-2.
+        //
+        // Both dictionaries need the CFType callbacks `cf_dict1` passes:
+        // without them keys are compared by address, so VT never finds
+        // the entry, and nothing is retained, so releasing our
+        // references right after would leave dangling ones inside.
+        let extensions: sys::CFDictionaryRef = match &self.extradata {
+            Some((atom_key, atom_bytes)) => unsafe {
+                let data = sys::cf_data(vt, atom_bytes);
+                let key = sys::cf_string(vt, atom_key);
+                let atoms = sys::cf_dict1(vt, key as sys::CFTypeRef, data as sys::CFTypeRef);
+                let atoms_key = sys::cf_string(vt, "SampleDescriptionExtensionAtoms");
+                let extensions =
+                    sys::cf_dict1(vt, atoms_key as sys::CFTypeRef, atoms as sys::CFTypeRef);
+                for owned in [
+                    data as sys::CFTypeRef,
+                    key as sys::CFTypeRef,
+                    atoms as sys::CFTypeRef,
+                    atoms_key as sys::CFTypeRef,
+                ] {
+                    (vt.cf_release)(owned);
+                }
+                extensions
+            },
+            None => std::ptr::null_mut(),
+        };
 
-        // Build format description from (codec_type, width, height) with the
-        // optional extension dictionary attached. VT consumes the dictionary
-        // by copying it into the resulting CMVideoFormatDescription; we
-        // release our refs immediately after the call returns.
+        // Build the format description from (codec_type, width, height)
+        // with the optional extension dictionary attached. The
+        // description keeps its own copy of it.
         let mut fmt_desc: sys::CMVideoFormatDescriptionRef = std::ptr::null_mut();
         let st = unsafe {
             (vt.cm_video_fmt_create)(
@@ -1603,22 +1703,8 @@ impl BlobDecoder {
                 &mut fmt_desc,
             )
         };
-        unsafe {
-            if !extensions.is_null() {
-                (vt.cf_release)(extensions);
-            }
-            if !ext_outer_key.is_null() {
-                (vt.cf_release)(ext_outer_key);
-            }
-            if !ext_inner_dict.is_null() {
-                (vt.cf_release)(ext_inner_dict);
-            }
-            if !ext_inner_key.is_null() {
-                (vt.cf_release)(ext_inner_key);
-            }
-            if !ext_inner_val.is_null() {
-                (vt.cf_release)(ext_inner_val);
-            }
+        if !extensions.is_null() {
+            unsafe { (vt.cf_release)(extensions) };
         }
         if st != K_OS_STATUS_NO_ERROR {
             return Err(vt_error(
@@ -1729,6 +1815,8 @@ impl BlobDecoder {
             )
         };
         if status != K_OS_STATUS_NO_ERROR {
+            // Not handed over: still ours to free.
+            unsafe { libc_free(data_copy) };
             return Err(vt_error("CMBlockBufferCreateWithMemoryBlock", status));
         }
 
@@ -1789,43 +1877,70 @@ impl BlobDecoder {
     /// no such header or it matches the live configuration.
     fn coded_config(&self, unit: &[u8]) -> Option<CodedConfig> {
         let current = (self.width, self.height);
-        let (size, atom) = match self.framer {
+        let next = match self.framer {
             FrameSplit::Whole => match self.codec_type {
-                K_CM_VIDEO_CODEC_TYPE_JPEG => (jpeg_sof_size(unit)?, None),
-                K_CM_VIDEO_CODEC_TYPE_VP9 => (vp9_key_frame_size(unit)?, None),
+                K_CM_VIDEO_CODEC_TYPE_JPEG => CodedConfig::sized(jpeg_sof_size(unit)?),
+                K_CM_VIDEO_CODEC_TYPE_VP9 => {
+                    let h = vp9_key_frame_header(unit)?;
+                    CodedConfig {
+                        size: (h.frame_width as usize, h.frame_height as usize),
+                        atom: Some(("vpcC", build_vpcc_record(&h))),
+                        layout: chroma_layout(h.subsampling_x, h.subsampling_y, h.bit_depth),
+                    }
+                }
                 _ => return None,
             },
-            FrameSplit::Mpeg2Es => (mpeg2_sequence_size(unit)?, None),
+            FrameSplit::Mpeg2Es => CodedConfig::sized(mpeg2_sequence_size(unit)?),
             FrameSplit::Av1Whole => {
                 let sh = extract_av1_sequence_header_obu(unit).filter(|s| !s.is_empty())?;
-                let size = sequence_header_payload(sh)
+                let atom = Some(("av1C", build_av1c_config_record(sh)));
+                match sequence_header_payload(sh)
                     .and_then(|p| oxideav_bitstream::av1::parse_sequence_header(p).ok())
-                    .map(|s| (s.max_frame_width() as usize, s.max_frame_height() as usize))
-                    .unwrap_or(current);
-                (size, Some(("av1C", build_av1c_config_record(sh))))
+                {
+                    Some(s) => {
+                        let c = &s.color_config;
+                        CodedConfig {
+                            size: (s.max_frame_width() as usize, s.max_frame_height() as usize),
+                            atom,
+                            // VT delivers monochrome streams as 4:2:0.
+                            layout: chroma_layout(
+                                c.subsampling_x || c.monochrome,
+                                c.subsampling_y || c.monochrome,
+                                c.bit_depth,
+                            ),
+                        }
+                    }
+                    None => CodedConfig {
+                        size: current,
+                        atom,
+                        layout: None,
+                    },
+                }
             }
             FrameSplit::Mpeg4PartTwoEs => {
                 let vol = extract_mpeg4_part_two_vol(unit).filter(|v| carries_mpeg4_vol(v))?;
-                (current, Some(("esds", build_mpeg4_part_two_esds(vol))))
+                CodedConfig {
+                    atom: Some(("esds", build_mpeg4_part_two_esds(vol))),
+                    ..CodedConfig::sized(current)
+                }
             }
             FrameSplit::VvcEs => {
                 let prefix = extract_vvc_config_prefix(unit).filter(|p| !p.is_empty())?;
                 if extract_vvc_nals_of_type(prefix, VVC_SPS_NUT).is_empty() {
                     return None;
                 }
-                (
-                    current,
-                    Some(("vvcC", build_vvc_decoder_config_record(prefix))),
-                )
+                CodedConfig {
+                    atom: Some(("vvcC", build_vvc_decoder_config_record(prefix))),
+                    ..CodedConfig::sized(current)
+                }
             }
         };
-        if size.0 == 0 || size.1 == 0 {
+        if next.size.0 == 0 || next.size.1 == 0 {
             return None;
         }
-        let atom_changed = atom
-            .as_ref()
-            .is_some_and(|a| self.extradata.as_ref() != Some(a));
-        (size != current || atom_changed).then_some(CodedConfig { size, atom })
+        let atom_changed = next.atom.is_some() && self.extradata != next.atom;
+        let layout_changed = !self.declared && next.layout.is_some() && self.target != next.layout;
+        (next.size != current || atom_changed || layout_changed).then_some(next)
     }
 
     /// Adopt `next`: drain and release the live session (its pictures
@@ -1833,7 +1948,7 @@ impl BlobDecoder {
     /// new size / configuration record for the next `ensure_session`.
     /// Before the first frame the stated description follows the new
     /// size.
-    fn reconfigure(&mut self, next: CodedConfig) {
+    fn reconfigure(&mut self, next: CodedConfig) -> Result<()> {
         if !self.session.is_null()
             && let Ok(vt) = sys::vtable()
         {
@@ -1853,11 +1968,24 @@ impl BlobDecoder {
         if next.atom.is_some() {
             self.extradata = next.atom;
         }
+        // A header that states its own layout decides the label, unless
+        // the container declared one.
+        if let Some(label) = next.layout.filter(|_| !self.declared) {
+            let request = pixbuf::request_for_label(label, self.full_range).ok_or_else(|| {
+                Error::unsupported(format!(
+                    "videotoolbox: cannot deliver {} frames as {label:?}",
+                    self.codec_id
+                ))
+            })?;
+            self.target = Some(label);
+            self.request = Some(request);
+        }
         self.shape.predict(
             Some(self.width as u32),
             Some(self.height as u32),
             self.target,
         );
+        Ok(())
     }
 
     /// Move the callback's frames into the output queue, converting each
@@ -2006,7 +2134,7 @@ impl Decoder for BlobDecoder {
                     let size = jpeg_sof_size(&packet.data).unwrap_or((self.width, self.height));
                     self.target = Some(l);
                     self.request = pixbuf::request_for_label(l, true);
-                    self.reconfigure(CodedConfig { size, atom: None });
+                    self.reconfigure(CodedConfig::sized(size))?;
                 }
                 _ => {}
             }
@@ -2070,7 +2198,7 @@ impl Decoder for BlobDecoder {
             // another size, a new configuration record) gets a session
             // built for it; pictures of the old session are drained first.
             if let Some(next) = self.coded_config(unit) {
-                self.reconfigure(next);
+                self.reconfigure(next)?;
             }
             self.ensure_session()?;
             let pts = if idx == 0 { packet.pts } else { None };
@@ -2153,6 +2281,17 @@ impl Decoder for BlobDecoder {
     fn output_params_generation(&self) -> u64 {
         self.shape.generation()
     }
+}
+
+/// Planar label of a VP9 / AV1 sample layout.
+fn chroma_layout(sub_x: bool, sub_y: bool, bit_depth: u8) -> Option<PixelFormat> {
+    let chroma_format_idc = match (sub_x, sub_y) {
+        (true, true) => 1,
+        (true, false) => 2,
+        (false, false) => 3,
+        (false, true) => return None,
+    };
+    layout_label(chroma_format_idc, u32::from(bit_depth))
 }
 
 /// Default output label of a blob codec when the container declares no
@@ -3205,6 +3344,38 @@ mod tests {
     /// `kCMVideoCodecType_AV1` must match the four-character code `'av01'`
     /// (the same fourcc carried in the AV1 ISOBMFF `av01` sample entry).
     /// The constant is `0x61763031` = `b'a' b'v' b'0' b'1'`.
+    /// The records of a 4:2:0 8-bit and of a full-range 4:4:4 10-bit
+    /// stream, field by field per the VP9 ISOBMFF binding.
+    #[test]
+    fn vpcc_record_layout() {
+        let mut h = super::Vp9UncompressedHeader::default();
+        (h.bit_depth, h.color_space) = (8, 2);
+        (h.subsampling_x, h.subsampling_y) = (true, true);
+        (h.frame_width, h.frame_height) = (1920, 1080);
+        assert_eq!(
+            super::build_vpcc_record(&h),
+            [1, 0, 0, 0, 0, 40, 0x80, 2, 2, 1, 0, 0]
+        );
+        (h.profile, h.bit_depth, h.color_space) = (3, 10, 5);
+        (h.subsampling_x, h.subsampling_y) = (false, false);
+        h.color_range = true;
+        (h.frame_width, h.frame_height) = (3840, 2160);
+        assert_eq!(
+            super::build_vpcc_record(&h),
+            [1, 0, 0, 0, 3, 50, 0xA7, 2, 2, 9, 0, 0]
+        );
+    }
+
+    #[test]
+    fn vp9_level_honours_size_and_side() {
+        assert_eq!(super::vp9_level(256, 144), 10);
+        assert_eq!(super::vp9_level(1280, 720), 31);
+        assert_eq!(super::vp9_level(3840, 2160), 50);
+        // Small area, long side.
+        assert_eq!(super::vp9_level(4096, 16), 40);
+        assert_eq!(super::vp9_level(16_384, 8_704), 62);
+    }
+
     #[test]
     fn av1_codec_type_is_av01_fourcc() {
         let expected = u32::from_be_bytes(*b"av01");

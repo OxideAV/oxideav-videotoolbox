@@ -469,7 +469,7 @@ unsafe extern "C" fn decomp_callback(
         return;
     }
     let frame = unsafe { pixbuf::pixel_buffer_to_frame(vt, image_buffer) };
-    unsafe { (vt.cv_pb_unlock)(image_buffer, 0) };
+    unsafe { (vt.cv_pb_unlock)(image_buffer, K_CV_PIXEL_BUFFER_LOCK_FLAGS_READ_ONLY) };
 
     match frame {
         Ok((f, label, dims)) => {
