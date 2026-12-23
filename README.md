@@ -263,6 +263,12 @@ the record's length size. Packets holding several coded pictures are
 split into access units on the H.264 §7.4.1.2.3 / H.265 §7.4.2.4.4
 boundaries.
 
+An H.264 frame coded as a field pair is two access units, in one packet
+or two. The first field waits for the second and both go in one
+`CMSampleBuffer`, which holds frames: one picture comes back, with the
+time of the first field. A field whose other half never comes is
+submitted alone, when the next picture or `flush` shows it.
+
 Codecs without parameter sets (MJPEG `'jpeg'`, ProRes) share one
 `blob.rs` `BlobDecoder` / `BlobEncoder` driver built on
 `CMVideoFormatDescriptionCreate(width, height, codecType)`. ProRes

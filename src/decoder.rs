@@ -17,7 +17,10 @@
 //!   §7.4.2.4.4 boundaries); any other packet is length-prefixed with the
 //!   configuration record's `lengthSizeMinusOne + 1` (4 when no record
 //!   was seen). Each access unit is re-framed with 4-byte lengths and
-//!   handed to VideoToolbox as one `CMSampleBuffer`.
+//!   handed to VideoToolbox as one `CMSampleBuffer`. The two access
+//!   units of an H.264 frame coded as a field pair share one: a sample
+//!   buffer holds frames, and one image buffer is due per frame. The
+//!   first field waits for the picture after it, or for `flush`.
 //! * **Output order.** VideoToolbox returns pictures in decode order
 //!   (measured: `kVTDecodeFrame_EnableTemporalProcessing` defers the
 //!   callbacks but never re-orders them). Each access unit is submitted
@@ -780,12 +783,47 @@ struct Held {
     shape: Shape,
 }
 
+/// One field of a frame coded as two pictures (H.264 `field_pic_flag`).
+#[derive(Clone, Copy, Debug)]
+struct CodedField {
+    bottom: bool,
+    reference: bool,
+    frame_num: u32,
+    /// IDR pictures and those with MMCO 5 only come as first fields.
+    starts_sequence: bool,
+}
+
+impl CodedField {
+    /// Whether `next`, the following picture in decoding order, is the
+    /// other field of this one's frame: opposite parity and the same
+    /// `frame_num` (H.264 §3.30, §3.31). A reference field followed by a
+    /// non-reference one is accepted too: a new frame would have another
+    /// `frame_num` (§7.4.3).
+    fn is_completed_by(&self, next: &CodedField) -> bool {
+        self.bottom != next.bottom
+            && self.frame_num == next.frame_num
+            && (self.reference || !next.reference)
+            && !next.starts_sequence
+    }
+}
+
+/// A first field on hold until the next picture tells whether it is the
+/// other field of the same frame.
+struct FirstField {
+    field: CodedField,
+    nals: Vec<Vec<u8>>,
+    info: Submitted,
+    random_access: bool,
+}
+
 /// What a picture's slice header says about its place in display order.
 struct PictureOrder {
     /// Picture order count within the coded video sequence.
     count: i64,
     /// The picture starts a new coded video sequence.
     starts_sequence: bool,
+    /// The picture is one field of a frame.
+    field: Option<CodedField>,
     /// Reorder depth of its SPS, and whether the stream states it (as
     /// opposed to the upper bound of the level).
     depth: usize,
@@ -884,11 +922,19 @@ impl OrderState {
                 let mut info = h264_slice_info(vcl, sps, pps)?;
                 info.mmco5 = has_mmco5(headers, vcl);
                 let s = sps.get(&info.sps_id)?;
+                // Every earlier picture is output before either
+                // (§C.4.4).
+                let starts_sequence = info.idr || info.mmco5;
                 Some(PictureOrder {
                     count: poc.next(s, &info),
-                    // Every earlier picture is output before either
-                    // (§C.4.4).
-                    starts_sequence: info.idr || info.mmco5,
+                    starts_sequence,
+                    field: info.field_pic.then_some(CodedField {
+                        bottom: info.bottom_field,
+                        reference: info.reference,
+                        // §7.4.3: inferred to be 0 after MMCO 5.
+                        frame_num: if info.mmco5 { 0 } else { info.frame_num },
+                        starts_sequence,
+                    }),
                     depth: s.reorder_depth(),
                     depth_is_exact: s.reorder_depth_is_exact(),
                 })
@@ -900,6 +946,8 @@ impl OrderState {
                 Some(PictureOrder {
                     count,
                     starts_sequence,
+                    // H.265 fields are pictures of their own (§D.3.3).
+                    field: None,
                     depth: s.reorder_depth(),
                     depth_is_exact: true,
                 })
@@ -1012,6 +1060,8 @@ pub struct NalVtDecoder {
     order: OrderState,
     /// Submitted access units VideoToolbox has not returned yet, by stamp.
     pending: HashMap<i64, Submitted>,
+    /// A field whose frame may not be complete yet.
+    first_field: Option<FirstField>,
     /// Decoded pictures waiting for display order, sorted by
     /// `(period, poc, seq)`.
     held: Vec<Held>,
@@ -1071,6 +1121,7 @@ impl NalVtDecoder {
             request: None,
             order: OrderState::new(codec),
             pending: HashMap::new(),
+            first_field: None,
             held: Vec::new(),
             period: 0,
             depth: 16,
@@ -1273,6 +1324,54 @@ impl NalVtDecoder {
         Ok(lost.unwrap_or(status))
     }
 
+    /// Decode one frame (or an unpaired field), replacing a session the
+    /// system took away.
+    fn decode_picture(
+        &mut self,
+        nals: &[&[u8]],
+        info: Submitted,
+        random_access: bool,
+    ) -> Result<()> {
+        // (Re)build the session on first use and on parameter-set change.
+        self.ensure_session()?;
+        if self.session.is_null() {
+            // VCL data before any parameter set: nothing to decode with.
+            return Ok(());
+        }
+        let mut status = self.decode_unit(nals, info)?;
+        if sys::is_session_lost(status) {
+            // The system took the session away (sleep, a decoder
+            // service restart). A picture decoding can start at gets
+            // a new one right now; any other waits for the next that
+            // does, and this error tells why there is a gap.
+            self.teardown_session();
+            self.resync = true;
+            if random_access {
+                self.ensure_session()?;
+                status = self.decode_unit(nals, info)?;
+            }
+        }
+        if status != K_OS_STATUS_NO_ERROR {
+            if sys::is_session_lost(status) {
+                self.teardown_session();
+            }
+            self.pull_frames();
+            return Err(vt_error("VTDecompressionSessionDecodeFrame", status));
+        }
+        self.resync = false;
+        Ok(())
+    }
+
+    /// Decode the first field on hold by itself: the other field of its
+    /// frame is not coming.
+    fn decode_first_field(&mut self) -> Result<()> {
+        let Some(first) = self.first_field.take() else {
+            return Ok(());
+        };
+        let nals: Vec<&[u8]> = first.nals.iter().map(Vec::as_slice).collect();
+        self.decode_picture(&nals, first.info, first.random_access)
+    }
+
     /// Invalidate and release the live session. Decoding is synchronous,
     /// so its pictures are already with the callback state.
     fn teardown_session(&mut self) {
@@ -1436,6 +1535,7 @@ impl Decoder for NalVtDecoder {
         nals.retain(|nal| self.codec.is_base_layer(nal));
         let units = split_access_units(self.codec, &nals);
 
+        let mut unpaired = Ok(());
         for (idx, unit) in units.iter().enumerate() {
             let mut vcl: Vec<&[u8]> = Vec::with_capacity(unit.len());
             let mut first_vcl: Option<(u8, &[u8])> = None;
@@ -1445,6 +1545,11 @@ impl Decoder for NalVtDecoder {
                 };
                 match self.codec.param_set_slot(t) {
                     Some(slot) => {
+                        // A new SPS comes with a new sequence, not
+                        // between the fields of a frame.
+                        if slot == 1 && !self.params.sets[1].iter().any(|n| n == nal) {
+                            unpaired = unpaired.and(self.decode_first_field());
+                        }
                         self.params.file(self.codec, slot, nal);
                         self.order.file(slot, nal);
                     }
@@ -1474,21 +1579,36 @@ impl Decoder for NalVtDecoder {
             if let Some(id) = self.order.sps_id(first_vcl) {
                 self.params.activate_sps(self.codec, id);
             }
-            let poc = self.order.picture(first_vcl).map(|p| {
+            let order = self.order.picture(first_vcl);
+            let field = order.as_ref().and_then(|p| p.field);
+            let poc = order.map(|p| {
                 if p.starts_sequence {
                     self.period += 1;
                 }
                 (self.depth, self.depth_is_exact) = (p.depth, p.depth_is_exact);
                 p.count
             });
-            if (self.resync && !random_access) || self.order.is_skipped(first_type) {
+
+            // A frame coded as two fields is still one frame for
+            // VideoToolbox: both pictures go in one sample, and one image
+            // buffer comes back.
+            if let Some(first) = &self.first_field
+                && field.is_some_and(|f| first.field.is_completed_by(&f))
+                && let Some(mut first) = self.first_field.take()
+            {
+                // §8.2.1: the lower of the two field counts.
+                first.info.poc = first.info.poc.zip(poc).map(|(a, b)| a.min(b));
+                let mut nals: Vec<&[u8]> = first.nals.iter().map(Vec::as_slice).collect();
+                // One sample, so no access unit delimiter half way.
+                vcl.retain(|nal| self.codec.nal_type(nal) != Some(9));
+                nals.append(&mut vcl);
+                self.decode_picture(&nals, first.info, first.random_access)?;
                 continue;
             }
+            // Its error must not cost the current picture.
+            unpaired = unpaired.and(self.decode_first_field());
 
-            // (Re)build the session on first use and on parameter-set change.
-            self.ensure_session()?;
-            if self.session.is_null() {
-                // VCL data before any parameter set: nothing to decode with.
+            if (self.resync && !random_access) || self.order.is_skipped(first_type) {
                 continue;
             }
             let info = Submitted {
@@ -1499,31 +1619,20 @@ impl Decoder for NalVtDecoder {
                 // (Annex-B streams handed over in bulk) have none.
                 pts: if idx == 0 { packet.pts } else { None },
             };
-            let mut status = self.decode_unit(&vcl, info)?;
-            if sys::is_session_lost(status) {
-                // The system took the session away (sleep, a decoder
-                // service restart). A picture decoding can start at gets
-                // a new one right now; any other waits for the next that
-                // does, and this error tells why there is a gap.
-                self.teardown_session();
-                self.resync = true;
-                if random_access {
-                    self.ensure_session()?;
-                    status = self.decode_unit(&vcl, info)?;
-                }
+            if let Some(field) = field {
+                self.first_field = Some(FirstField {
+                    field,
+                    nals: vcl.iter().map(|n| n.to_vec()).collect(),
+                    info,
+                    random_access,
+                });
+                continue;
             }
-            if status != K_OS_STATUS_NO_ERROR {
-                if sys::is_session_lost(status) {
-                    self.teardown_session();
-                }
-                self.pull_frames();
-                return Err(vt_error("VTDecompressionSessionDecodeFrame", status));
-            }
-            self.resync = false;
+            self.decode_picture(&vcl, info, random_access)?;
         }
 
         self.pull_frames();
-        Ok(())
+        unpaired
     }
 
     fn receive_frame(&mut self) -> Result<Frame> {
@@ -1548,6 +1657,7 @@ impl Decoder for NalVtDecoder {
     }
 
     fn flush(&mut self) -> Result<()> {
+        let last_field = self.decode_first_field();
         if !self.session.is_null()
             && let Ok(vt) = sys::vtable()
         {
@@ -1560,7 +1670,7 @@ impl Decoder for NalVtDecoder {
         if let Some(e) = self.take_error() {
             return Err(e);
         }
-        Ok(())
+        last_field
     }
 
     fn reset(&mut self) -> Result<()> {
@@ -1577,6 +1687,7 @@ impl Decoder for NalVtDecoder {
             g.error = None;
         }
         self.pending.clear();
+        self.first_field = None;
         self.held.clear();
         self.output_queue.clear();
         self.period += 1;
@@ -1734,6 +1845,33 @@ mod tests {
         ps.file(NalCodec::H264, 1, SPS_H264);
         ps.activate_sps(NalCodec::H264, 7);
         assert_eq!(ps.sets[1].len(), 1);
+    }
+
+    #[test]
+    fn fields_of_one_frame() {
+        let field = |bottom, reference, frame_num| CodedField {
+            bottom,
+            reference,
+            frame_num,
+            starts_sequence: false,
+        };
+        let top = field(false, true, 4);
+        assert!(top.is_completed_by(&field(true, true, 4)));
+        assert!(top.is_completed_by(&field(true, false, 4)));
+        assert!(field(true, false, 5).is_completed_by(&field(false, false, 5)));
+        // Same parity, another frame, or a reference field after a
+        // non-reference one: a frame of its own.
+        assert!(!top.is_completed_by(&field(false, true, 4)));
+        assert!(!top.is_completed_by(&field(true, true, 5)));
+        assert!(!field(false, false, 5).is_completed_by(&field(true, true, 5)));
+        // An IDR frame is an IDR field and a P or I field, never the
+        // other way round.
+        let idr = CodedField {
+            starts_sequence: true,
+            ..field(false, true, 0)
+        };
+        assert!(idr.is_completed_by(&field(true, true, 0)));
+        assert!(!field(true, true, 0).is_completed_by(&idr));
     }
 
     #[test]
