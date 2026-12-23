@@ -167,78 +167,116 @@ pub fn same_layout(a: PixelFormat, b: PixelFormat) -> bool {
 }
 
 /// Copy `rows` rows of `row_bytes` bytes out of a plane with stride
-/// `bpr` into a tightly-packed vector (rows past the buffer are zero —
+/// `bpr` into a tightly-packed vector (bytes past the stride are zero —
 /// VideoToolbox buffers always cover the picture, this is defensive).
 ///
 /// # Safety
 /// `base` must point to at least `bpr * rows` readable bytes (or be
 /// null, in which case the plane comes back zeroed).
 unsafe fn copy_rows(base: *const u8, bpr: usize, rows: usize, row_bytes: usize) -> Vec<u8> {
-    let mut out = vec![0u8; row_bytes * rows];
     if base.is_null() {
-        return out;
+        return vec![0; row_bytes * rows];
     }
     let take = row_bytes.min(bpr);
+    let mut out = Vec::with_capacity(row_bytes * rows);
     for r in 0..rows {
-        let src = unsafe { std::slice::from_raw_parts(base.add(r * bpr), take) };
-        out[r * row_bytes..r * row_bytes + take].copy_from_slice(src);
+        out.extend_from_slice(unsafe { std::slice::from_raw_parts(base.add(r * bpr), take) });
+        out.resize((r + 1) * row_bytes, 0);
     }
     out
 }
 
-/// Split an interleaved `CbCr` plane (`bytes_per_sample` 1 or 2, little
-/// endian when 2) into two planar chroma planes of `cw × ch` samples,
-/// shifting each sample right by `shift` bits (10-bit-in-MSBs formats).
+/// [`copy_rows`] for `width` little-endian 16-bit words a row, each
+/// shifted right by `shift` bits on the way (10-bit-in-MSBs formats).
+///
+/// # Safety
+/// As for [`copy_rows`].
+unsafe fn copy_words(
+    base: *const u8,
+    bpr: usize,
+    rows: usize,
+    width: usize,
+    shift: u32,
+) -> Vec<u8> {
+    let mut out = vec![0u8; width * 2 * rows];
+    if base.is_null() || width == 0 {
+        return out;
+    }
+    let take = width.min(bpr / 2) * 2;
+    for (r, row) in out.chunks_exact_mut(width * 2).enumerate() {
+        let src = unsafe { std::slice::from_raw_parts(base.add(r * bpr), take) };
+        for (d, s) in row.as_chunks_mut::<2>().0.iter_mut().zip(src.as_chunks().0) {
+            *d = shifted(*s, shift);
+        }
+    }
+    out
+}
+
+fn shifted(word: [u8; 2], shift: u32) -> [u8; 2] {
+    (u16::from_le_bytes(word) >> shift).to_le_bytes()
+}
+
+/// Split an interleaved `CbCr` plane into two planar chroma planes of
+/// `cw × ch` samples. `split` takes the `PAIR` bytes of one Cb / Cr pair
+/// apart into two samples of `SAMPLE` bytes.
 ///
 /// # Safety
 /// `base` must point to at least `bpr * ch` readable bytes (or be null).
-unsafe fn split_chroma(
+unsafe fn split_chroma<const PAIR: usize, const SAMPLE: usize>(
     base: *const u8,
     bpr: usize,
     cw: usize,
     ch: usize,
-    bytes_per_sample: usize,
-    shift: u32,
+    split: impl Fn([u8; PAIR]) -> ([u8; SAMPLE], [u8; SAMPLE]),
 ) -> (Vec<u8>, Vec<u8>) {
-    let row_bytes = cw * bytes_per_sample;
+    let row_bytes = cw * SAMPLE;
     let mut u = vec![0u8; row_bytes * ch];
     let mut v = vec![0u8; row_bytes * ch];
-    if base.is_null() {
+    if base.is_null() || cw == 0 {
         return (u, v);
     }
-    let pairs = (bpr / (2 * bytes_per_sample)).min(cw);
-    for r in 0..ch {
-        let row =
-            unsafe { std::slice::from_raw_parts(base.add(r * bpr), pairs * 2 * bytes_per_sample) };
-        let (ur, vr) = (
-            &mut u[r * row_bytes..(r + 1) * row_bytes],
-            &mut v[r * row_bytes..(r + 1) * row_bytes],
-        );
-        if bytes_per_sample == 1 {
-            for c in 0..pairs {
-                ur[c] = row[2 * c];
-                vr[c] = row[2 * c + 1];
-            }
-        } else {
-            for c in 0..pairs {
-                let cb = u16::from_le_bytes([row[4 * c], row[4 * c + 1]]) >> shift;
-                let cr = u16::from_le_bytes([row[4 * c + 2], row[4 * c + 3]]) >> shift;
-                ur[2 * c..2 * c + 2].copy_from_slice(&cb.to_le_bytes());
-                vr[2 * c..2 * c + 2].copy_from_slice(&cr.to_le_bytes());
-            }
+    let take = (bpr / PAIR).min(cw) * PAIR;
+    let rows = u
+        .chunks_exact_mut(row_bytes)
+        .zip(v.chunks_exact_mut(row_bytes));
+    for (r, (ur, vr)) in rows.enumerate() {
+        let src = unsafe { std::slice::from_raw_parts(base.add(r * bpr), take) };
+        let samples = ur.as_chunks_mut().0.iter_mut().zip(vr.as_chunks_mut().0);
+        for (pair, (cb, cr)) in src.as_chunks().0.iter().zip(samples) {
+            (*cb, *cr) = split(*pair);
         }
     }
     (u, v)
 }
 
-/// Shift every little-endian 16-bit word of `plane` right by `shift`.
-fn shift_words(plane: &mut [u8], shift: u32) {
-    if shift == 0 {
-        return;
-    }
-    for w in plane.as_chunks_mut::<2>().0 {
-        let v = u16::from_le_bytes([w[0], w[1]]) >> shift;
-        w.copy_from_slice(&v.to_le_bytes());
+/// [`split_chroma`] of 8-bit samples.
+///
+/// # Safety
+/// As for [`split_chroma`].
+unsafe fn split_chroma_bytes(
+    base: *const u8,
+    bpr: usize,
+    cw: usize,
+    ch: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    unsafe { split_chroma(base, bpr, cw, ch, |[cb, cr]| ([cb], [cr])) }
+}
+
+/// [`split_chroma`] of 16-bit words, each shifted right by `shift` bits.
+///
+/// # Safety
+/// As for [`split_chroma`].
+unsafe fn split_chroma_words(
+    base: *const u8,
+    bpr: usize,
+    cw: usize,
+    ch: usize,
+    shift: u32,
+) -> (Vec<u8>, Vec<u8>) {
+    unsafe {
+        split_chroma(base, bpr, cw, ch, |[b0, b1, r0, r1]| {
+            (shifted([b0, b1], shift), shifted([r0, r1], shift))
+        })
     }
 }
 
@@ -289,7 +327,7 @@ pub unsafe fn pixel_buffer_to_frame(
         FOURCC_420V | FOURCC_420F | FOURCC_422V | FOURCC_422F | FOURCC_444V | FOURCC_444F => {
             let (cw, ch) = chroma_dims(label, width, height);
             let y = unsafe { copy_rows(plane_ptr(0), plane_bpr(0), height, width) };
-            let (u, v) = unsafe { split_chroma(plane_ptr(1), plane_bpr(1), cw, ch, 1, 0) };
+            let (u, v) = unsafe { split_chroma_bytes(plane_ptr(1), plane_bpr(1), cw, ch) };
             vec![plane(width, y), plane(cw, u), plane(cw, v)]
         }
         // 8-bit planar 4:2:0: three planes already.
@@ -341,16 +379,15 @@ pub unsafe fn pixel_buffer_to_frame(
         // 10-bit-in-MSBs bi-planar → low-10-bit words.
         FOURCC_X420 | FOURCC_XF20 | FOURCC_X422 | FOURCC_XF22 | FOURCC_X444 | FOURCC_XF44 => {
             let (cw, ch) = chroma_dims(label, width, height);
-            let mut y = unsafe { copy_rows(plane_ptr(0), plane_bpr(0), height, width * 2) };
-            shift_words(&mut y, 6);
-            let (u, v) = unsafe { split_chroma(plane_ptr(1), plane_bpr(1), cw, ch, 2, 6) };
+            let y = unsafe { copy_words(plane_ptr(0), plane_bpr(0), height, width, 6) };
+            let (u, v) = unsafe { split_chroma_words(plane_ptr(1), plane_bpr(1), cw, ch, 6) };
             vec![plane(width * 2, y), plane(cw * 2, u), plane(cw * 2, v)]
         }
         // 16-bit bi-planar, copied verbatim.
         FOURCC_SV22 | FOURCC_SV44 => {
             let (cw, ch) = chroma_dims(label, width, height);
             let y = unsafe { copy_rows(plane_ptr(0), plane_bpr(0), height, width * 2) };
-            let (u, v) = unsafe { split_chroma(plane_ptr(1), plane_bpr(1), cw, ch, 2, 0) };
+            let (u, v) = unsafe { split_chroma_words(plane_ptr(1), plane_bpr(1), cw, ch, 0) };
             vec![plane(width * 2, y), plane(cw * 2, u), plane(cw * 2, v)]
         }
         // Packed 16-bit 4:2:2 (Cb0 Y0 Cr0 Y1 per 2 pixels) → planar.
@@ -583,10 +620,35 @@ mod tests {
         assert!(deliver_as(f, PixelFormat::Yuv444P, PixelFormat::Yuv420P).is_none());
     }
 
+    /// Padded rows, a stride shorter than the row, 8- and 10-bit samples.
     #[test]
-    fn shift_words_moves_msb_aligned_samples_down() {
-        let mut p = 0x8000u16.to_le_bytes().to_vec();
-        shift_words(&mut p, 6);
-        assert_eq!(u16::from_le_bytes([p[0], p[1]]), 0x200);
+    fn plane_copies_drop_padding_and_align_samples() {
+        let src: Vec<u8> = (0..32).collect();
+        let p = src.as_ptr();
+        unsafe {
+            assert_eq!(copy_rows(p, 8, 2, 5), [0, 1, 2, 3, 4, 8, 9, 10, 11, 12]);
+            assert_eq!(copy_rows(p, 3, 2, 4), [0, 1, 2, 0, 3, 4, 5, 0]);
+            assert_eq!(copy_rows(std::ptr::null(), 8, 1, 3), [0; 3]);
+            assert_eq!(
+                split_chroma_bytes(p, 8, 3, 2),
+                (vec![0, 2, 4, 8, 10, 12], vec![1, 3, 5, 9, 11, 13])
+            );
+        }
+        // 0x200 in the high 10 bits of each word, then its neighbours.
+        let words: Vec<u8> = [0x200u16, 0x201, 0x3FF, 0]
+            .iter()
+            .flat_map(|w| (w << 6).to_le_bytes())
+            .collect();
+        let le = |w: &[u16]| -> Vec<u8> { w.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        unsafe {
+            assert_eq!(
+                copy_words(words.as_ptr(), 8, 1, 4, 6),
+                le(&[0x200, 0x201, 0x3FF, 0])
+            );
+            assert_eq!(
+                split_chroma_words(words.as_ptr(), 8, 2, 1, 6),
+                (le(&[0x200, 0x3FF]), le(&[0x201, 0]))
+            );
+        }
     }
 }
