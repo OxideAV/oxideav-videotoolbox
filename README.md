@@ -198,18 +198,26 @@ the stream signals (H.264 / HEVC VUI, VP9 and AV1 headers).
 
 ### Known differences from the pure-Rust decoders
 
-Measured on an M1 Max with macOS 27.2.1. Progressive H.264 (1080p and 4K,
-with B-pictures) and 8-bit VP9 come out bit-identical. Two clips do not:
+Measured on an M1 Max with macOS 27.2.1. What the video chip decodes
+comes out bit-identical to the pure-Rust decoders: progressive H.264
+(1080p and 4K, with B-pictures), 8-bit and 10-bit HEVC up to 4K, 8-bit
+VP9.
 
-* Interlaced H.264 (x264, MBAFF, 1080 lines): 26 of 60 pictures differ, in
-  few samples but by up to nearly the full range. The pure-Rust decoder
-  gives the reference result for all 60.
-* MPEG-2 with B-pictures (720 lines): every picture differs, by 0.19 on
-  average and 58 at most. The pure-Rust decoder stays within 3 of the
-  reference.
+What the chip refuses, VideoToolbox decodes in software of its own,
+without saying so, and that software is not always exact:
 
-The bridge treats these streams like the ones that match, and the cause is
-not known. Use `--no-hwaccel` where exact pictures matter.
+* Interlaced H.264 (`frame_mbs_only_flag` 0). In streams that mix frame
+  and field macroblocks (x264, MBAFF), 26 of 60 pictures of one clip
+  differ, and up to 38 of 40 with weighted B-pictures, in few samples but
+  by up to 236. AVFoundation alone gives the same pictures as this bridge.
+  The bridge therefore asks for the chip or nothing here, and answers
+  `Error::Unsupported` when there is none, so that the exact pure-Rust
+  decoder takes over. `options["hardware"]` set to `enable` gets
+  VideoToolbox's own choice back.
+* MPEG-2 and MPEG-4 Part 2. Every picture differs, by 0.2 on average and
+  58 at most, mostly in the chroma planes; the pure-Rust MPEG-2 decoder
+  stays within 3 of the reference. The bridge still offers both; use
+  `--no-hwaccel` where exact pictures matter.
 
 ### Output description and mid-stream shape changes
 

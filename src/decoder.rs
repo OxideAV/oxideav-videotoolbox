@@ -1110,6 +1110,12 @@ impl OrderState {
     }
 }
 
+/// Whether an H.264 SPS NAL unit (header included) allows fields and
+/// field macroblocks (`frame_mbs_only_flag` 0, §7.4.2.1.1).
+fn may_be_interlaced(sps: &[u8]) -> bool {
+    H264Sps::parse(sps).is_some_and(|s| !s.frame_mbs_only)
+}
+
 /// Colour signal an SPS NAL unit (header included) states in its VUI
 /// (H.264 §E.2.1, H.265 §E.3.1, H.274 §7.2); unspecified when it has
 /// none.
@@ -1410,6 +1416,24 @@ impl NalVtDecoder {
         Ok(fmt_desc)
     }
 
+    /// Whether to open the session on the video chip or not at all.
+    ///
+    /// What the chip refuses, VideoToolbox decodes in software of its own
+    /// without saying so. For interlaced H.264 (`frame_mbs_only_flag` 0)
+    /// that is the case on Apple silicon, and those pictures are not
+    /// exact (see the README), while the pure-Rust decoder's are. So such
+    /// a stream is for the chip or for the next implementation. Only
+    /// before anything was decoded, as the pipeline cannot change decoder
+    /// later. `options["hardware"]` wins over this.
+    fn chip_or_nothing(&self) -> bool {
+        self.codec == NalCodec::H264
+            && self.hw_mode.is_none()
+            && self.next_seq == 0
+            && self.params.sets[1]
+                .first()
+                .is_some_and(|sps| may_be_interlaced(sps))
+    }
+
     /// Have a session that decodes with the active parameter sets.
     fn ensure_session(&mut self) -> Result<()> {
         if !self.params.is_complete() {
@@ -1448,11 +1472,24 @@ impl NalVtDecoder {
         }
 
         let request = self.request.unwrap_or(pixbuf::FOURCC_420V);
-        let session = match create_vt_session(vt, fmt_desc, request, &self.state, self.hw_mode) {
+        let chip_or_nothing = self.chip_or_nothing();
+        let hw_mode = if chip_or_nothing {
+            Some(HardwareMode::Require)
+        } else {
+            self.hw_mode
+        };
+        let session = match create_vt_session(vt, fmt_desc, request, &self.state, hw_mode) {
             Ok(s) => s,
             Err(e) => {
                 unsafe { (vt.cf_release)(fmt_desc) };
-                return Err(e);
+                return Err(if chip_or_nothing {
+                    // An M1 Max answers kVTVideoDecoderMalfunctionErr.
+                    Error::unsupported(format!(
+                        "videotoolbox: no hardware decoder takes this interlaced H.264 stream ({e})"
+                    ))
+                } else {
+                    e
+                });
             }
         };
 
@@ -1939,6 +1976,15 @@ mod tests {
 
     const SPS_H264: &[u8] = &[0x67, 0x64, 0x00, 0x0A, 0xAC, 0xD9, 0x47];
     const PPS_H264: &[u8] = &[0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0];
+
+    /// 64x96 with fields allowed, and a progressive 4:2:0 High stream.
+    #[test]
+    fn interlaced_h264_is_recognised() {
+        let paff = &[0x67, 0x4D, 0x00, 0x0A, 0x96, 0x56, 0x23, 0x24];
+        assert!(may_be_interlaced(paff));
+        assert!(!may_be_interlaced(SPS_H264));
+        assert!(!may_be_interlaced(&[0x67]));
+    }
 
     #[test]
     fn annex_b_and_length_prefixed_framing() {
