@@ -1550,6 +1550,16 @@ fn is_mpeg4_intra(unit: &[u8]) -> bool {
         .any(|w| w[..4] == [0, 0, 1, 0xB6] && w[4] >> 6 == 0)
 }
 
+/// The part of an MPEG-4 Part 2 header prefix that describes the stream:
+/// up to the Group of VOP header (`00 00 01 B3`, ISO/IEC 14496-2 §6.2.4),
+/// whose time code differs at every one and is not configuration.
+fn mpeg4_stream_headers(prefix: &[u8]) -> &[u8] {
+    match prefix.windows(4).position(|w| w == [0, 0, 1, 0xB3]) {
+        Some(at) if at > 0 => &prefix[..at],
+        _ => prefix,
+    }
+}
+
 /// `true` when an MPEG-4 Part 2 header prefix holds a Video Object
 /// Layer start code (`00 00 01 20..2F`, ISO/IEC 14496-2 Table 6-3) —
 /// a GOV-only prefix does not re-configure the stream.
@@ -1636,7 +1646,8 @@ pub struct BlobDecoder {
     height: usize,
     framer: FrameSplit,
     /// Optional configuration-record atom supplied to VT via
-    /// `kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms`.
+    /// `kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms`:
+    /// from the container (MPEG-4 Part 2) or the stream's own headers.
     /// The pair is `(atom_key, payload)` where `atom_key` is the
     /// four-character atom name (`"esds"` for MPEG-4 Part 2, `"av1C"`
     /// for AV1) and `payload` is the raw atom bytes. Set lazily on the
@@ -1725,6 +1736,15 @@ impl BlobDecoder {
             })?),
             None => None,
         };
+        // MP4, MOV and Matroska keep the MPEG-4 Part 2 headers (the esds
+        // DecoderSpecificInfo) in the track description, and nothing
+        // makes the stream repeat them.
+        let extradata = (framer == FrameSplit::Mpeg4PartTwoEs
+            && carries_mpeg4_vol(&params.extradata))
+        .then(|| {
+            let headers = mpeg4_stream_headers(&params.extradata);
+            ("esds", build_mpeg4_part_two_esds(headers))
+        });
         let mut shape = ShapeTracker::new(CodecId::new(codec_id));
         shape.predict(
             Some(width as u32),
@@ -1738,7 +1758,7 @@ impl BlobDecoder {
             width,
             height,
             framer,
-            extradata: None,
+            extradata,
             target,
             request,
             full_range,
@@ -2033,7 +2053,7 @@ impl BlobDecoder {
             FrameSplit::Mpeg4PartTwoEs => {
                 let vol = extract_mpeg4_part_two_vol(unit).filter(|v| carries_mpeg4_vol(v))?;
                 CodedConfig {
-                    atom: Some(("esds", build_mpeg4_part_two_esds(vol))),
+                    atom: Some(("esds", build_mpeg4_part_two_esds(mpeg4_stream_headers(vol)))),
                     ..CodedConfig::sized(current)
                 }
             }
@@ -2241,8 +2261,9 @@ impl Decoder for BlobDecoder {
             }
         }
 
-        // Before the session exists, sniff the codec's configuration record
-        // out of the first packet so it can be supplied to VT as a
+        // Before the session exists, and when the container gave none,
+        // sniff the codec's configuration record out of the first packet
+        // so it can be supplied to VT as a
         // SampleDescriptionExtensionAtoms entry. Two paths today:
         //
         // * MPEG-4 Part 2: VT enforces VOL-via-extension-atoms on some hosts.
@@ -2262,7 +2283,8 @@ impl Decoder for BlobDecoder {
                     if let Some(vol) = extract_mpeg4_part_two_vol(&packet.data)
                         && !vol.is_empty()
                     {
-                        self.extradata = Some(("esds", build_mpeg4_part_two_esds(vol)));
+                        let headers = mpeg4_stream_headers(vol);
+                        self.extradata = Some(("esds", build_mpeg4_part_two_esds(headers)));
                     }
                 }
                 FrameSplit::Av1Whole => {
@@ -3191,6 +3213,19 @@ mod tests {
         split_mpeg4_part_two_access_units, split_vvc_access_units, split_vvc_nal_units,
         vvc_is_vcl_nut, vvc_nal_unit_type,
     };
+
+    /// The time code of a Group of VOP header is not configuration: two
+    /// key frames with the same VOL describe the same stream.
+    #[test]
+    fn mpeg4_stream_headers_end_at_the_group_of_vop() {
+        use super::{carries_mpeg4_vol, mpeg4_stream_headers};
+        let vol: &[u8] = &[0, 0, 1, 0xB0, 1, 0, 0, 1, 0x20, 0xC4, 0, 0, 1, 0xB2, 0x4C];
+        for gov in [&[0u8, 0, 1, 0xB3, 0x00][..], &[0, 0, 1, 0xB3, 0x10], &[]] {
+            assert_eq!(mpeg4_stream_headers(&cat(&[vol, gov])), vol);
+        }
+        assert!(carries_mpeg4_vol(vol));
+        assert!(!carries_mpeg4_vol(&[0, 0, 1, 0xB3, 0x00]));
+    }
 
     // Start codes: B3 = sequence header, B8 = GOP, 00 = picture, B5 = ext.
     const SEQ: &[u8] = &[0x00, 0x00, 0x01, 0xB3, 0xAA];

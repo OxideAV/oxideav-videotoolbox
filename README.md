@@ -291,8 +291,10 @@ Codecs whose elementary stream is not pre-framed get an in-codec
 Container-framed codecs (VP9, AV1) use `FrameSplit::Whole` — one
 demuxed `Packet` is one access unit.
 
-For decoders whose VT path requires the configuration record
-out-of-band, the bridge harvests the leading non-VCL configuration
+MPEG-4 Part 2 headers held by the container (`esds`
+DecoderSpecificInfo, Matroska CodecPrivate) are used when
+`CodecParameters::extradata` has them. Otherwise, for decoders whose VT
+path requires the configuration record out-of-band, the bridge harvests the leading non-VCL configuration
 prefix from the first packet and supplies it through
 `kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms`: an
 ISO/IEC 14496-1 ESDS blob keyed `"esds"` for MPEG-4 Part 2, a `vpcC`
