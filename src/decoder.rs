@@ -50,6 +50,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
+use oxideav_bitstream::h264::stream::H264Parser;
 use oxideav_core::{
     CodecId, CodecParameters, ColorRange, ColorSignal, Decoder, Error, Frame, Packet, PixelFormat,
     Result, VideoFrame,
@@ -58,7 +59,7 @@ use oxideav_core::{
 use crate::encoder::{HardwareMode, build_hw_spec_dict, parse_hardware_mode, vt_error};
 use crate::nalparse::{
     BitReader, H264PocState, H264Pps, H264Sps, HevcPocState, HevcPps, HevcSps, h264_slice_info,
-    hevc_slice_info,
+    has_mmco5, hevc_slice_info,
 };
 use crate::pixbuf;
 use crate::shape::{Shape, ShapeTracker};
@@ -759,9 +760,9 @@ unsafe fn libc_free(ptr: *mut c_void) {
 /// holds it.
 #[derive(Clone, Copy, Debug)]
 struct Submitted {
-    /// Coded-video-sequence number (bumped at every IDR / IRAP that
-    /// starts a sequence) — pictures of an earlier sequence always come
-    /// out first.
+    /// Coded-video-sequence number (bumped where the order count starts
+    /// over: IDR, MMCO 5, an IRAP that starts a sequence) — pictures of
+    /// an earlier sequence always come out first.
     period: u64,
     /// Picture order count within the sequence (`None`: the slice header
     /// could not be read — the picture is emitted in decode order).
@@ -797,6 +798,8 @@ enum OrderState {
         sps: HashMap<u32, H264Sps>,
         pps: HashMap<u32, H264Pps>,
         poc: H264PocState,
+        /// The same sets for the reader of whole slice headers.
+        headers: Box<H264Parser>,
     },
     Hevc {
         sps: HashMap<u32, HevcSps>,
@@ -812,6 +815,7 @@ impl OrderState {
                 sps: HashMap::new(),
                 pps: HashMap::new(),
                 poc: H264PocState::default(),
+                headers: Box::default(),
             },
             NalCodec::Hevc => OrderState::Hevc {
                 sps: HashMap::new(),
@@ -824,19 +828,25 @@ impl OrderState {
     /// File a parameter-set NAL unit (`slot` 1 = SPS, 2 = PPS).
     fn file(&mut self, slot: usize, nal: &[u8]) {
         match self {
-            OrderState::H264 { sps, pps, .. } => match slot {
-                1 => {
-                    if let Some(s) = H264Sps::parse(nal) {
-                        sps.insert(s.id, s);
+            OrderState::H264 {
+                sps, pps, headers, ..
+            } => {
+                // A set it refuses only hides MMCO 5 in slices using it.
+                let _ = headers.process_nal(nal);
+                match slot {
+                    1 => {
+                        if let Some(s) = H264Sps::parse(nal) {
+                            sps.insert(s.id, s);
+                        }
                     }
-                }
-                2 => {
-                    if let Some(p) = H264Pps::parse(nal) {
-                        pps.insert(p.id, p);
+                    2 => {
+                        if let Some(p) = H264Pps::parse(nal) {
+                            pps.insert(p.id, p);
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             OrderState::Hevc { sps, pps, .. } => match slot {
                 1 => {
                     if let Some(s) = HevcSps::parse(nal) {
@@ -865,12 +875,20 @@ impl OrderState {
     /// when the slice header cannot be read.
     fn picture(&mut self, vcl: &[u8]) -> Option<PictureOrder> {
         match self {
-            OrderState::H264 { sps, pps, poc } => {
-                let info = h264_slice_info(vcl, sps, pps)?;
+            OrderState::H264 {
+                sps,
+                pps,
+                poc,
+                headers,
+            } => {
+                let mut info = h264_slice_info(vcl, sps, pps)?;
+                info.mmco5 = has_mmco5(headers, vcl);
                 let s = sps.get(&info.sps_id)?;
                 Some(PictureOrder {
                     count: poc.next(s, &info),
-                    starts_sequence: info.idr,
+                    // Every earlier picture is output before either
+                    // (§C.4.4).
+                    starts_sequence: info.idr || info.mmco5,
                     depth: s.reorder_depth(),
                     depth_is_exact: s.reorder_depth_is_exact(),
                 })

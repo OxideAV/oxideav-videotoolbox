@@ -237,9 +237,9 @@ depth is exceeded (H.264 VUI `max_num_reorder_frames`, else the level's
 `MaxDpbFrames`; H.265 `sps_max_num_reorder_pics`), when the container's
 decode timeline (`dts < pts` seen; only for streams that do not state
 their reorder depth) proves them due, at a new coded video
-sequence, and in full at `flush`. Known limit: a
-`memory_management_control_operation` equal to 5 is not detected (the
-order-count history resets at IDR pictures only). RASL pictures
+sequence, and in full at `flush`. An H.264 picture with
+`memory_management_control_operation` 5 starts a sequence for this
+purpose, like an IDR picture. RASL pictures
 of the CRA picture decoding starts at are passed over (H.265 §8.3.3).
 
 MPEG-2 reference pictures wait for the next reference picture, so

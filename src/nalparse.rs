@@ -18,12 +18,13 @@
 //! §7.3.3 up to the order-count fields, and the H.265 twins §7.3.2.2.1 /
 //! §7.3.2.3.1 / §7.3.6.1.
 //!
-//! Known limit: a `memory_management_control_operation` equal to 5 sits
-//! past the reference-list syntax and is not detected; the order-count
-//! history is reset at IDR pictures only.
+//! `memory_management_control_operation` 5, which restarts the order
+//! count like an IDR picture does, sits past the reference-list syntax:
+//! [`has_mmco5`] reads that far with the `oxideav-bitstream` parser.
 
 use std::collections::HashMap;
 
+use oxideav_bitstream::h264::stream::{H264Event, H264Parser};
 use oxideav_core::{ColorSignal, PixelFormat};
 
 /// Exp-Golomb bit reader over an RBSP (emulation-prevention bytes removed).
@@ -399,6 +400,30 @@ pub struct H264PictureInfo {
     pub delta_pic_order_cnt_bottom: i32,
     pub delta_pic_order_cnt: [i32; 2],
     pub sps_id: u32,
+    /// The picture carries `memory_management_control_operation` 5: once
+    /// decoded it counts as the start of a sequence. The caller fills
+    /// this in, see [`has_mmco5`].
+    pub mmco5: bool,
+}
+
+/// Whether the slice in `nal` (header byte included) carries
+/// `memory_management_control_operation` 5 (§7.4.3.3): every earlier
+/// picture stops being a reference and the order count starts over at
+/// this one (§8.2.1). `parser` holds the stream's parameter sets. A
+/// header it cannot read is taken not to.
+pub fn has_mmco5(parser: &mut H264Parser, nal: &[u8]) -> bool {
+    // The lists and weights before the marking commands take at most a
+    // few hundred bytes.
+    const HEAD: usize = 1024;
+    // Only a reference picture has marking commands, and an IDR picture
+    // restarts the count anyway.
+    if !nal.first().is_some_and(|b| b & 0x60 != 0 && b & 0x1F == 1) {
+        return false;
+    }
+    matches!(
+        parser.process_nal(&nal[..nal.len().min(HEAD)]),
+        Ok(H264Event::Slice(s)) if s.header.has_mmco5()
+    )
 }
 
 /// Parse the slice header of `nal` (a VCL NAL unit, header byte included)
@@ -454,6 +479,7 @@ pub fn h264_slice_info(
         delta_pic_order_cnt_bottom,
         delta_pic_order_cnt,
         sps_id: sps.id,
+        mmco5: false,
     })
 }
 
@@ -469,7 +495,9 @@ pub struct H264PocState {
 impl H264PocState {
     /// `PicOrderCnt( )` of the picture (`Min( TopFieldOrderCnt,
     /// BottomFieldOrderCnt )` for a frame, the field's own count for a
-    /// field), updating the state for the next picture.
+    /// field), updating the state for the next picture. A picture with
+    /// `memory_management_control_operation` 5 counts 0, as if the
+    /// sequence started there.
     pub fn next(&mut self, sps: &H264Sps, p: &H264PictureInfo) -> i64 {
         let (top, bottom) = match sps.pic_order_cnt_type {
             0 => {
@@ -556,13 +584,23 @@ impl H264PocState {
                 (temp, temp)
             }
         };
-        if !p.field_pic {
+        let count = if !p.field_pic {
             top.min(bottom)
         } else if p.bottom_field {
             bottom
         } else {
             top
+        };
+        if !p.mmco5 {
+            return count;
         }
+        // §8.2.1: its own count is subtracted from both field counts,
+        // and what follows counts from there.
+        *self = Self {
+            prev_pic_order_cnt_lsb: if p.bottom_field { 0 } else { top - count },
+            ..Self::default()
+        };
+        0
     }
 
     /// §8.2.1.2 / §8.2.1.3 `FrameNumOffset`.
@@ -1019,6 +1057,56 @@ mod tests {
         assert_eq!(st.next(&sps, &info), 0);
     }
 
+    /// MMCO 5 is found behind the list and weight syntax, and what
+    /// follows counts from the picture that carries it.
+    #[test]
+    fn mmco5_restarts_the_order_count() {
+        let sps = H264Sps::parse(X264_SPS).unwrap();
+        let pps = H264Pps::parse(X264_PPS).unwrap();
+        let (sm, pm) = (sps_map(sps.clone()), HashMap::from([(0, pps)]));
+        let mut headers = H264Parser::new();
+        headers.process_nal(X264_SPS).unwrap();
+        headers.process_nal(X264_PPS).unwrap();
+        let default_refs = headers.pps(0).unwrap().num_ref_idx_l0_default_active_minus1 + 1;
+        // A P slice up to its deblocking syntax; `marking` is what
+        // dec_ref_pic_marking( ) holds.
+        let slice = |frame_num: u32, lsb: u32, marking: &str| {
+            let mut s = format!("{}{}{}", ue(0), ue(5), ue(0));
+            s += &format!("{:0w$b}", frame_num, w = sps.log2_max_frame_num as usize);
+            s += &format!("{:0w$b}", lsb, w = sps.log2_max_pic_order_cnt_lsb as usize);
+            s += "00"; // no list size override, no list modification
+            s += &(ue(0) + &ue(0) + &"00".repeat(default_refs.into())); // no weights
+            s += marking;
+            s += &(ue(0) + &ue(0) + &ue(1)); // cabac_init, qp_delta, no deblocking
+            let mut nal = vec![0x41];
+            nal.extend(bits(&(s + "1")));
+            nal
+        };
+        let mut st = H264PocState::default();
+        let mut run = |nal: &[u8]| {
+            let mut info = h264_slice_info(nal, &sm, &pm).expect("slice");
+            info.mmco5 = has_mmco5(&mut headers, nal);
+            (st.next(&sps, &info), info.mmco5)
+        };
+        let sliding = "0";
+        // Mark picture 1 unused, then restart.
+        let restart = "1".to_owned() + &ue(1) + &ue(0) + &ue(5) + &ue(0);
+        assert_eq!(run(&slice(1, 20, sliding)), (20, false));
+        assert_eq!(run(&slice(2, 40, &restart)), (0, true));
+        // Without the restart this would be 64 + 4.
+        assert_eq!(run(&slice(1, 4, sliding)), (4, false));
+        // Types 1 and 2 count from a frame_num of 0.
+        let mut sps = sps.clone();
+        sps.pic_order_cnt_type = 2;
+        let mut st = H264PocState::default();
+        let mut info = h264_slice_info(&slice(9, 0, sliding), &sm, &pm).unwrap();
+        assert_eq!(st.next(&sps, &info), 18);
+        info.mmco5 = true;
+        assert_eq!(st.next(&sps, &info), 0);
+        (info.mmco5, info.frame_num) = (false, 1);
+        assert_eq!(st.next(&sps, &info), 2);
+    }
+
     #[test]
     fn h264_poc_type_2_is_decode_order() {
         let mut sps = H264Sps::parse(X264_SPS).unwrap();
@@ -1034,6 +1122,7 @@ mod tests {
             delta_pic_order_cnt_bottom: 0,
             delta_pic_order_cnt: [0, 0],
             sps_id: 0,
+            mmco5: false,
         };
         assert_eq!(st.next(&sps, &pic(true, true, 0)), 0);
         assert_eq!(st.next(&sps, &pic(false, true, 1)), 2);
@@ -1065,6 +1154,7 @@ mod tests {
             delta_pic_order_cnt_bottom: 0,
             delta_pic_order_cnt: [0, 0],
             sps_id: 0,
+            mmco5: false,
         };
         assert_eq!(st.next(&sps, &pic(true, true, 0)), 0);
         assert_eq!(st.next(&sps, &pic(false, true, 1)), 2);
