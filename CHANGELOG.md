@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Encoder packets carry the timestamps of their own sample, frames without one follow the cadence
 - Encoders refuse frames that are not 8-bit 4:2:0 and keep the full range of those that are
 - Outstanding callbacks finish before a session is invalidated
+- Out-of-range H.264 / HEVC parameter set fields no longer overflow
 
 ## [0.0.7](https://github.com/OxideAV/oxideav-videotoolbox/compare/v0.0.6...v0.0.7) - 2026-12-13
 

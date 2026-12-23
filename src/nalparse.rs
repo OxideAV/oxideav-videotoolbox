@@ -98,6 +98,13 @@ impl BitReader {
         Some((1u32 << zeros) - 1 + suffix)
     }
 
+    /// `ue(v)` of an element the standard bounds by `max`; `None` past
+    /// it, so no corrupt parameter set gets to overflow a later sum or
+    /// shift.
+    fn ue_up_to(&mut self, max: u32) -> Option<u32> {
+        self.ue().filter(|&v| v <= max)
+    }
+
     /// `se(v)` (§9.1.1, Table 9-3): codeNum k ↦ (−1)^(k+1) ⌈k/2⌉.
     pub fn se(&mut self) -> Option<i32> {
         let k = self.ue()? as i64;
@@ -151,7 +158,7 @@ impl H264Sps {
             if chroma_format_idc == 3 {
                 separate_colour_plane = r.flag()?;
             }
-            bit_depth = r.ue()? + 8;
+            bit_depth = r.ue_up_to(6)? + 8;
             r.ue()?; // bit_depth_chroma_minus8
             r.skip(1)?; // qpprime_y_zero_transform_bypass_flag
             if r.flag()? {
@@ -164,7 +171,7 @@ impl H264Sps {
                 }
             }
         }
-        let log2_max_frame_num = r.ue()? + 4;
+        let log2_max_frame_num = r.ue_up_to(12)? + 4;
         let pic_order_cnt_type = r.ue()?;
         let mut log2_max_pic_order_cnt_lsb = 0;
         let mut delta_pic_order_always_zero = false;
@@ -172,7 +179,7 @@ impl H264Sps {
         let mut offset_for_top_to_bottom_field = 0;
         let mut offset_for_ref_frame = Vec::new();
         if pic_order_cnt_type == 0 {
-            log2_max_pic_order_cnt_lsb = r.ue()? + 4;
+            log2_max_pic_order_cnt_lsb = r.ue_up_to(12)? + 4;
         } else if pic_order_cnt_type == 1 {
             delta_pic_order_always_zero = r.flag()?;
             offset_for_non_ref_pic = r.se()?;
@@ -187,8 +194,10 @@ impl H264Sps {
         }
         let max_num_ref_frames = r.ue()?;
         r.skip(1)?; // gaps_in_frame_num_value_allowed_flag
-        let pic_width_in_mbs = r.ue()? + 1;
-        let pic_height_in_map_units = r.ue()? + 1;
+        // Far above what any level allows (§A.3.1).
+        const MAX_MBS_PER_SIDE: u32 = 1 << 14;
+        let pic_width_in_mbs = r.ue_up_to(MAX_MBS_PER_SIDE)? + 1;
+        let pic_height_in_map_units = r.ue_up_to(MAX_MBS_PER_SIDE)? + 1;
         let frame_mbs_only = r.flag()?;
         if !frame_mbs_only {
             r.skip(1)?; // mb_adaptive_frame_field_flag
@@ -265,7 +274,7 @@ fn skip_scaling_list(r: &mut BitReader, size: usize) -> Option<()> {
     let mut next = 8i32;
     for _ in 0..size {
         if next != 0 {
-            let delta = r.se()?;
+            let delta = r.se().filter(|d| (-128..=127).contains(d))?;
             next = (last + delta + 256) % 256;
         }
         last = if next == 0 { last } else { next };
@@ -671,9 +680,9 @@ impl HevcSps {
                 r.ue()?; // conf_win_*_offset
             }
         }
-        let bit_depth = r.ue()? + 8;
+        let bit_depth = r.ue_up_to(8)? + 8;
         r.ue()?; // bit_depth_chroma_minus8
-        let log2_max_pic_order_cnt_lsb = r.ue()? + 4;
+        let log2_max_pic_order_cnt_lsb = r.ue_up_to(12)? + 4;
         let ordering_info_present = r.flag()?;
         let first = if ordering_info_present {
             0
@@ -1210,6 +1219,26 @@ mod tests {
         st.sequence_start_pending = true; // end of sequence
         st.next(&sps, &pic(21, 8));
         assert!(st.skip_rasl);
+    }
+
+    /// Out-of-range elements end the parse instead of overflowing.
+    #[test]
+    fn corrupt_parameter_sets_are_refused() {
+        // Profile 100, level 10, id 0, 4:2:0, then the element under test.
+        let head = "01100100 00000000 00001010 1 010";
+        let huge = &ue(u32::MAX - 1);
+        for tail in [
+            huge.clone(),                                                    // bit depth
+            format!("1 1 0 1 1 {}", "0".repeat(31) + "1" + &"1".repeat(31)), // delta_scale
+            format!("1 1 0 0 {huge}"),                                       // frame_num
+            format!("1 1 0 0 1 1 {huge}"),                                   // order count
+            format!("1 1 0 0 1 1 1 1 0 {huge}"),                             // width
+            format!("1 1 0 0 1 1 1 1 0 1 {huge}"),                           // height
+        ] {
+            let mut nal = vec![0x67];
+            nal.extend(bits(&format!("{head}{tail}{}", "0".repeat(64))));
+            assert_eq!(H264Sps::parse(&nal), None, "{tail}");
+        }
     }
 
     #[test]
