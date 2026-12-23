@@ -1363,13 +1363,17 @@ impl Drop for VtEncoder {
             // down, then CFRelease the object reference — sessions are CF
             // objects and invalidating alone leaks them.
             unsafe {
+                // A frame whose completion failed is still pending, and
+                // its callback writes to `self.state`: let it return
+                // first. A non-numeric time completes every frame.
+                (vt.vt_comp_complete)(self.session, CMTime::invalid());
                 (vt.vt_comp_invalidate)(self.session);
                 (vt.cf_release)(self.session);
             }
             // Balance the `Arc::into_raw(Arc::clone(&state))` handed to
             // `VTCompressionSessionCreate` as the callback refcon.
-            // Invalidate guarantees no further callback invocations, so
-            // the raw pointer (== `Arc::as_ptr(&self.state)`) can be
+            // Every frame is complete and the session gone, so no callback
+            // is left to come: the raw pointer (== `Arc::as_ptr(&self.state)`) can be
             // reclaimed; `self.state` still holds its own reference, so
             // the allocation stays alive until the struct finishes
             // dropping.

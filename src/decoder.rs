@@ -1546,6 +1546,10 @@ impl NalVtDecoder {
         }
         if let Ok(vt) = sys::vtable() {
             unsafe {
+                // The callback writes to `self.state` through a plain
+                // pointer: let the last one return first. Apple does not
+                // say whether invalidating waits for them.
+                (vt.vt_decomp_wait)(self.session);
                 // Per VTDecompressionSession.h: invalidate to tear it
                 // down, then CFRelease the object reference (a session
                 // is a CF object; invalidating alone leaks it).

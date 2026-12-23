@@ -2051,6 +2051,10 @@ impl BlobDecoder {
             // sessions are CF objects and invalidating alone leaks them.
             unsafe {
                 if !self.session.is_null() {
+                    // The callback writes to `self.state` through a plain
+                    // pointer: let the last one return first. Apple does
+                    // not say whether invalidating waits for them.
+                    (vt.vt_decomp_wait)(self.session);
                     (vt.vt_decomp_invalidate)(self.session);
                     (vt.cf_release)(self.session);
                 }
@@ -2874,6 +2878,9 @@ impl Drop for BlobEncoder {
             // down, then CFRelease the object reference — sessions are CF
             // objects and invalidating alone leaks them.
             unsafe {
+                // Pending frames call back: let them do so while the
+                // state they write to is there (see `VtEncoder::drop`).
+                (vt.vt_comp_complete)(self.session, CMTime::invalid());
                 (vt.vt_comp_invalidate)(self.session);
                 (vt.cf_release)(self.session);
             }
