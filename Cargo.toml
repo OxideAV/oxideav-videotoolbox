@@ -26,7 +26,7 @@ oxideav-bitstream = { version = ">=0.0.4, <0.0.6", optional = true }
 # non-Apple-platform build ships a stub `register()` that's a no-op (the
 # crate body itself is `#![cfg(any(target_os = "macos", target_os = "ios"))]`).
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
-dlsym = "0.0.2"
+dlsym = "0.2.1"
 
 [features]
 default = ["registry"]
