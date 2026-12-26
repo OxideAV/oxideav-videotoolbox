@@ -590,8 +590,11 @@ pub struct Av1SeqHeaderFields {
     pub chroma_sample_position: u8,
 }
 
-impl From<&oxideav_bitstream::av1::Av1SequenceHeader> for Av1SeqHeaderFields {
-    fn from(s: &oxideav_bitstream::av1::Av1SequenceHeader) -> Self {
+impl Av1SeqHeaderFields {
+    /// The fields of a sequence header `oxideav-bitstream` parsed. Not a
+    /// public conversion: the parser's records stay out of this crate's
+    /// API.
+    fn of_sequence_header(s: &oxideav_bitstream::av1::Av1SequenceHeader) -> Self {
         let c = &s.color_config;
         Av1SeqHeaderFields {
             seq_profile: s.seq_profile,
@@ -937,7 +940,7 @@ pub fn build_av1c_config_record(sequence_header_obu: &[u8]) -> Vec<u8> {
     let fields = sequence_header_payload(sequence_header_obu)
         .map(
             |payload| match oxideav_bitstream::av1::parse_sequence_header(payload) {
-                Ok(s) => Av1SeqHeaderFields::from(&s),
+                Ok(s) => Av1SeqHeaderFields::of_sequence_header(&s),
                 // Outside the shared parser's envelope (several
                 // operating points): the local walk gets what it can.
                 Err(_) => parse_av1_seq_header_fields(payload),

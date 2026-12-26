@@ -147,13 +147,17 @@ impl ParamSets {
     /// parameter sets. `None` when nothing usable was found.
     pub fn from_extradata(codec: NalCodec, extradata: &[u8]) -> Option<Self> {
         let mut ps = ParamSets::default();
-        // A set of the base layer goes to the slot of its kind, once.
+        // A set of the base layer goes to the slot of its kind, once,
+        // and no more of them than the standard has ids: extradata
+        // cannot make this grow or search without bound either.
         let file = |ps: &mut ParamSets, nal: &[u8]| {
             if let Some(kind) = codec.parameter_set_kind(nal)
                 && codec.syntax().layer_id(nal) == Some(0)
-                && !ps.sets[slot(kind)].iter().any(|held| held == nal)
             {
-                ps.sets[slot(kind)].push(nal.to_vec());
+                let held = &mut ps.sets[slot(kind)];
+                if held.len() < codec.syntax().id_count(kind) && !held.iter().any(|h| h == nal) {
+                    held.push(nal.to_vec());
+                }
             }
         };
         if extradata.is_empty() {
@@ -886,6 +890,18 @@ mod tests {
         assert_eq!(record.sets, ps.sets);
         assert!(ParamSets::from_extradata(NalCodec::H264, &avcc[..10]).is_none());
         assert!(ParamSets::from_extradata(NalCodec::H264, &[]).is_none());
+
+        // Hostile extradata: more distinct sets than there are ids.
+        let mut flood = Vec::new();
+        for i in 0..2000u16 {
+            flood.extend_from_slice(&[0, 0, 1, 0x67, 0x42, 0, 0x1E]);
+            flood.extend_from_slice(&i.to_be_bytes());
+            flood.extend_from_slice(&[0xFF, 0, 0, 1, 0x68, 0xCE]);
+            flood.extend_from_slice(&i.to_be_bytes());
+            flood.push(0xFF);
+        }
+        let ps = ParamSets::from_extradata(NalCodec::H264, &flood).expect("sets");
+        assert_eq!((ps.sets[1].len(), ps.sets[2].len()), (32, 256));
 
         let ps = ParamSets::from_extradata(NalCodec::Hevc, HEVC).expect("annex b");
         assert!(ps.sets.iter().all(|kind| kind.len() == 1));
