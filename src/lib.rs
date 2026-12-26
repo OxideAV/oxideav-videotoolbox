@@ -138,9 +138,8 @@ pub mod blob;
 pub mod decoder;
 #[cfg(feature = "registry")]
 pub mod encoder;
-#[doc(hidden)] // H.264 / H.265 header parsing for output ordering — internal
 #[cfg(feature = "registry")]
-pub mod nalparse;
+mod nalfront;
 #[cfg(feature = "registry")]
 mod shape;
 

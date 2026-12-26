@@ -31,6 +31,8 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
+use oxideav_bitstream::mpeg2::{self, Mpeg2Picture};
+use oxideav_bitstream::mpeg4part2;
 use oxideav_core::{
     CodecId, CodecParameters, ColorRange, ColorSignal, Decoder, Encoder, Error, Frame, Packet,
     PixelFormat, Result, VideoFrame,
@@ -43,7 +45,7 @@ use crate::encoder::{
     parse_keyframe_interval_duration, resolve_expected_frame_rate, vt_decode_error, vt_error,
     vt_session_error,
 };
-use crate::nalparse::layout_label;
+use crate::nalfront::layout_label;
 use crate::pixbuf;
 use crate::shape::{Shape, ShapeTracker};
 use crate::sys::{
@@ -1564,7 +1566,6 @@ pub fn build_vp9_config_record(f: &Vp9ConfigFields) -> Option<Vec<u8>> {
 /// extended by the §6.2.2.3 sequence extension's size-extension bits
 /// when one follows), read with `oxideav-bitstream`.
 fn mpeg2_sequence_size(unit: &[u8]) -> Option<(usize, usize)> {
-    use oxideav_bitstream::mpeg2;
     let codes = mpeg2::find_start_codes(unit);
     let at = codes.iter().position(|&(code, _)| code == 0xB3)?;
     let seq = mpeg2::parse_sequence_header(&unit[codes[at].1..]).ok()?;
@@ -1586,89 +1587,54 @@ enum PictureKind {
     Bidirectional,
 }
 
-/// Kind of the picture in an MPEG-2 unit (`picture_coding_type`, ISO/IEC
-/// 13818-2 §6.2.3); `None` for the other framers, whose pictures are
-/// delivered as they come. That includes MPEG-4 Part 2: the system
-/// decoder opens no session for streams that announce B-VOPs.
-fn picture_kind(framer: FrameSplit, unit: &[u8]) -> Option<PictureKind> {
+/// The headers of the MPEG-2 picture in `unit` (ISO/IEC 13818-2 §6.2.3,
+/// read with `oxideav-bitstream`); `None` for the other framers and for
+/// a unit without a readable picture header.
+fn mpeg2_picture(framer: FrameSplit, unit: &[u8]) -> Option<Mpeg2Picture> {
     if framer != FrameSplit::Mpeg2Es {
         return None;
     }
-    let at = unit.windows(4).position(|w| w == [0, 0, 1, 0x00])?;
-    // temporal_reference(10), picture_coding_type(3)
-    match (unit.get(at + 5)? >> 3) & 7 {
-        3 => Some(PictureKind::Bidirectional),
-        _ => Some(PictureKind::Reference),
-    }
+    mpeg2::parse_picture(unit).ok()?
+}
+
+/// Kind of an MPEG-2 picture (`picture_coding_type`); `None` for the
+/// other framers, whose pictures are delivered as they come. That
+/// includes MPEG-4 Part 2: the system decoder opens no session for
+/// streams that announce B-VOPs.
+fn picture_kind(picture: Option<&Mpeg2Picture>) -> Option<PictureKind> {
+    picture.map(|p| {
+        if p.is_b_picture() {
+            PictureKind::Bidirectional
+        } else {
+            PictureKind::Reference
+        }
+    })
 }
 
 /// `true` when `unit` holds an MPEG-4 Part 2 I-VOP (`vop_coding_type` 0,
 /// ISO/IEC 14496-2 §6.2.5).
 fn is_mpeg4_intra(unit: &[u8]) -> bool {
-    unit.windows(5)
-        .any(|w| w[..4] == [0, 0, 1, 0xB6] && w[4] >> 6 == 0)
-}
-
-/// One field of an MPEG-2 frame coded as two pictures
-/// (`picture_structure`, ISO/IEC 13818-2 §6.3.10).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FieldPicture {
-    bottom: bool,
-    /// The two fields of a frame share it (§6.3.9).
-    temporal_reference: u16,
-}
-
-impl FieldPicture {
-    /// The field picture `unit` holds; `None` for a frame picture and for
-    /// the other codecs.
-    fn of(framer: FrameSplit, unit: &[u8]) -> Option<Self> {
-        if framer != FrameSplit::Mpeg2Es {
-            return None;
-        }
-        let codes = oxideav_bitstream::mpeg2::find_start_codes(unit);
-        let at = codes.iter().position(|&(code, _)| code == 0x00)?;
-        let header = unit.get(codes[at].1..)?;
-        let temporal_reference = u16::from(*header.first()?) << 2 | u16::from(*header.get(1)?) >> 6;
-        // picture_coding_extension( ): its id (4 bits), the f_codes (16),
-        // intra_dc_precision (2), picture_structure (2).
-        let extension = codes[at + 1..]
-            .iter()
-            .filter(|&&(code, _)| code == 0xB5)
-            .filter_map(|&(_, off)| unit.get(off..off + 3))
-            .find(|ext| ext[0] >> 4 == 8)?;
-        match extension[2] & 3 {
-            structure @ (1 | 2) => Some(FieldPicture {
-                bottom: structure == 2,
-                temporal_reference,
-            }),
-            _ => None,
-        }
-    }
-
-    /// Whether `next`, the following picture, is the other field of this
-    /// one's frame.
-    fn is_completed_by(self, next: FieldPicture) -> bool {
-        self.bottom != next.bottom && self.temporal_reference == next.temporal_reference
-    }
+    mpeg4part2::vop_coding_type(unit) == Some(mpeg4part2::VOP_CODING_TYPE_I)
 }
 
 /// The part of an MPEG-4 Part 2 header prefix that describes the stream:
-/// up to the Group of VOP header (`00 00 01 B3`, ISO/IEC 14496-2 §6.2.4),
-/// whose time code differs at every one and is not configuration.
+/// up to the Group of VOP header (ISO/IEC 14496-2 §6.2.4), whose time
+/// code differs at every one and is not configuration. A prefix whose
+/// Video Object Layer comes after one is taken whole.
 fn mpeg4_stream_headers(prefix: &[u8]) -> &[u8] {
-    match prefix.windows(4).position(|w| w == [0, 0, 1, 0xB3]) {
-        Some(at) if at > 0 => &prefix[..at],
-        _ => prefix,
+    let headers = mpeg4part2::configuration_headers(prefix);
+    if carries_mpeg4_vol(headers) {
+        headers
+    } else {
+        prefix
     }
 }
 
 /// `true` when an MPEG-4 Part 2 header prefix holds a Video Object
-/// Layer start code (`00 00 01 20..2F`, ISO/IEC 14496-2 Table 6-3) —
-/// a GOV-only prefix does not re-configure the stream.
+/// Layer start code (ISO/IEC 14496-2 Table 6-3) — a GOV-only prefix
+/// does not re-configure the stream.
 fn carries_mpeg4_vol(prefix: &[u8]) -> bool {
-    prefix
-        .windows(4)
-        .any(|w| w[0] == 0 && w[1] == 0 && w[2] == 1 && (0x20..=0x2F).contains(&w[3]))
+    mpeg4part2::has_video_object_layer(prefix)
 }
 
 // ─────────────────────────── Format description ──────────────────────────────
@@ -1784,7 +1750,7 @@ pub struct BlobDecoder {
     held: Option<(VideoFrame, Shape)>,
     /// An MPEG-2 field picture whose frame may not be complete yet, with
     /// its unit and timestamp.
-    first_field: Option<(FieldPicture, Vec<u8>, Option<i64>)>,
+    first_field: Option<(Mpeg2Picture, Vec<u8>, Option<i64>)>,
     /// A session was lost: units are passed over until one a new session
     /// can start with.
     resync: bool,
@@ -2025,7 +1991,8 @@ impl BlobDecoder {
             return Err(vt_decode_error("VTDecompressionSessionDecodeFrame", status));
         }
         self.resync = false;
-        self.pull_frames_as(picture_kind(self.framer, unit), pts);
+        let picture = mpeg2_picture(self.framer, unit);
+        self.pull_frames_as(picture_kind(picture.as_ref()), pts);
         Ok(())
     }
 
@@ -2473,12 +2440,15 @@ impl Decoder for BlobDecoder {
         let mut unpaired = Ok(());
         for (idx, unit) in units.iter().enumerate() {
             let pts = if idx == 0 { packet.pts } else { None };
-            let field = FieldPicture::of(self.framer, unit);
+            // One field of a frame coded as two pictures
+            // (`picture_structure`, ISO/IEC 13818-2 §6.3.10).
+            let field = mpeg2_picture(self.framer, unit).filter(Mpeg2Picture::is_field_picture);
             // A frame coded as two field pictures is still one frame for
             // VideoToolbox: both go in one sample, and one image buffer
-            // comes back.
+            // comes back. The two share their `temporal_reference`
+            // (§6.3.9).
             if let Some((first, mut both, first_pts)) = self.first_field.take() {
-                if field.is_some_and(|f| first.is_completed_by(f)) {
+                if field.as_ref().is_some_and(|f| first.is_completed_by(f)) {
                     both.extend_from_slice(unit);
                     self.decode_unit(&both, first_pts)?;
                     continue;
@@ -3343,9 +3313,9 @@ pub fn make_av1_decoder(params: &CodecParameters) -> Result<Box<dyn Decoder>> {
 /// description gets a `vvcC` atom, the same pattern as the `esds` of
 /// MPEG-4 Part 2 and the `av1C` of AV1. It is the container's own record
 /// (`CodecParameters::extradata`, ISO/IEC 14496-15 §11.2.4.2) as long as
-/// the stream keeps its parameter sets, and one built from the sets with
-/// [`build_vvc_decoder_config_record`] (`ptl_present_flag = 0` form)
-/// otherwise.
+/// the stream keeps its parameter sets, and one built from the sets
+/// (`oxideav_bitstream::h266::vvcc::write_vvcc`, `ptl_present_flag = 0`
+/// form) otherwise.
 ///
 /// The pure-Rust `oxideav-h266` decoder remains in the registry as a
 /// lower-priority fallback for any host where session creation fails.
@@ -3372,26 +3342,29 @@ mod tests {
 
     #[test]
     fn mpeg2_field_pictures_pair_up() {
-        use super::{FieldPicture, FrameSplit::*};
+        use super::{FrameSplit::*, Mpeg2Picture, mpeg2_picture};
         // temporal_reference, picture_structure.
         let unit = |tr: u16, structure: u8| {
             let mut u = vec![0, 0, 1, 0, (tr >> 2) as u8, (tr << 6) as u8 | 0x08, 0];
             u.extend([0, 0, 1, 0xB5, 0x8F, 0xFF, 0xF0 | structure, 0]);
             u
         };
-        let field = |tr, structure| FieldPicture::of(Mpeg2Es, &unit(tr, structure));
+        let field = |tr, structure| {
+            mpeg2_picture(Mpeg2Es, &unit(tr, structure)).filter(Mpeg2Picture::is_field_picture)
+        };
         assert_eq!(field(5, 3), None, "a frame picture");
-        assert_eq!(FieldPicture::of(Mpeg4PartTwoEs, &unit(5, 1)), None);
+        assert_eq!(mpeg2_picture(Mpeg4PartTwoEs, &unit(5, 1)), None);
         let (top, bottom) = (field(261, 1).unwrap(), field(261, 2).unwrap());
-        assert!((!top.bottom, bottom.bottom) == (true, true));
-        assert!(top.is_completed_by(bottom) && bottom.is_completed_by(top));
-        assert!(!top.is_completed_by(top));
-        assert!(!top.is_completed_by(field(5, 2).unwrap()));
+        assert_eq!(top.header.temporal_reference, 261);
+        assert!(top.is_completed_by(&bottom) && bottom.is_completed_by(&top));
+        assert!(!top.is_completed_by(&top));
+        assert!(!top.is_completed_by(&field(5, 2).unwrap()));
         // The sequence extension before the picture is not mistaken for
         // the picture's own.
         let sequence = [0, 0, 1, 0xB3, 0, 0, 0, 1, 0xB5, 0x14, 0x8A, 0x00];
         let with_header = [&sequence[..], &unit(5, 2)].concat();
-        assert!(FieldPicture::of(Mpeg2Es, &with_header).unwrap().bottom);
+        let picture = mpeg2_picture(Mpeg2Es, &with_header).unwrap();
+        assert!(picture.is_field_picture() && !picture.top_field_first());
     }
 
     /// The time code of a Group of VOP header is not configuration: two
@@ -3668,22 +3641,24 @@ mod tests {
 
     #[test]
     fn picture_kinds_of_mpeg_units() {
-        use super::{FrameSplit, PictureKind as K, is_mpeg4_intra, picture_kind};
+        use super::{FrameSplit, PictureKind as K, is_mpeg4_intra, mpeg2_picture, picture_kind};
+        let kind = |framer, unit: &[u8]| picture_kind(mpeg2_picture(framer, unit).as_ref());
         // temporal_reference 0, then picture_coding_type 1 / 2 / 3.
-        for (byte, kind) in [
+        for (byte, want) in [
             (0x08, K::Reference),
             (0x10, K::Reference),
             (0x18, K::Bidirectional),
         ] {
-            let unit = [0, 0, 1, 0xB3, 0x12, 0, 0, 1, 0x00, 0x00, byte, 0xFF];
-            assert_eq!(picture_kind(FrameSplit::Mpeg2Es, &unit), Some(kind));
+            let unit = [0, 0, 1, 0xB3, 0x12, 0, 0, 1, 0x00, 0x00, byte, 0xFF, 0xF8];
+            assert_eq!(kind(FrameSplit::Mpeg2Es, &unit), Some(want));
         }
-        assert_eq!(picture_kind(FrameSplit::Mpeg2Es, &[0, 0, 1, 0]), None);
-        assert_eq!(picture_kind(FrameSplit::Whole, &[0, 0, 1, 0, 0, 8]), None);
+        // A picture header cut short, and the other framers.
+        assert_eq!(kind(FrameSplit::Mpeg2Es, &[0, 0, 1, 0]), None);
+        assert_eq!(kind(FrameSplit::Whole, &[0, 0, 1, 0, 0, 8, 0, 0]), None);
         for (byte, intra) in [(0x00, true), (0x40, false), (0x80, false)] {
             let unit = [0, 0, 1, 0xB6, byte];
             assert_eq!(is_mpeg4_intra(&unit), intra);
-            assert_eq!(picture_kind(FrameSplit::Mpeg4PartTwoEs, &unit), None);
+            assert_eq!(kind(FrameSplit::Mpeg4PartTwoEs, &unit), None);
         }
     }
 
