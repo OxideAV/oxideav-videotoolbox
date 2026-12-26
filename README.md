@@ -23,8 +23,9 @@ Every non-zero `OSStatus` is rendered with its symbolic header name —
 e.g. `VTDecompressionSessionCreate: OSStatus -12906
 (kVTCouldNotFindVideoDecoderErr)` — via `sys::describe_os_status`, which
 covers the error enums of `VideoToolbox/VTErrors.h`, CoreMedia's
-`CMBlockBuffer.h` / `CMFormatDescription.h` / `CMSampleBuffer.h`, and
-CoreVideo's `CVReturn.h`. Statuses are classified onto the typed core
+`CMBlockBuffer.h` / `CMFormatDescription.h` /
+`CMFormatDescriptionBridge.h` / `CMSampleBuffer.h`, and CoreVideo's
+`CVReturn.h`. Statuses are classified onto the typed core
 error surface:
 
 * `Error::Unsupported` — the "not available on this host" family
@@ -34,7 +35,28 @@ error surface:
   `kVTPropertyNotSupportedErr`, `kVTPixelTransferNotSupportedErr`,
   needs-Rosetta, …) — the registry retries the pure-Rust impl.
 * `Error::InvalidData` — `kVTParameterErr`, `kVTVideoDecoderBadDataErr`.
-* `Error::Other` — malfunctions, allocation failures, unknown codes.
+* `Error::ResourceExhausted` — allocation failures
+  (`kVTAllocationFailedErr`, the CoreMedia buffer / description
+  allocation statuses).
+* `Error::Other` — what is left: encoder malfunctions and codes no
+  bound header names.
+
+Decoders never report a stream-driven failure as `Error::Other`; each
+stage has its own rule:
+
+| Stage | `InvalidData` | `Unsupported` |
+|-------|---------------|---------------|
+| H.264 / HEVC parameter sets, before the OS is called | an SPS `oxideav-bitstream` finds truncated or out of range | — (a set using a tool the parser does not model is passed on) |
+| Format description (`CMVideoFormatDescriptionCreate*`) | `kCMFormatDescription{,Bridge}Error_Invalid*` — for H.264 / HEVC only `Unsupported`, since the sets already passed the syntax check | every other status |
+| Session creation (`VTDecompressionSessionCreate`) | `kVTParameterErr`, `kVTVideoDecoderBadDataErr` | every other status |
+| Decode call and output callback | `kVTVideoDecoderBadDataErr`, `kVTVideoDecoderReferenceMissingErr` | the host family above, plus the decoder giving up (`kVTVideoDecoderMalfunctionErr`, `kVTSessionMalfunctionErr`, `kVTInvalidSessionErr`, `kVTVideoDecoderUnknownErr`, …) |
+
+With a configuration record in `CodecParameters::extradata` (`avcC` /
+`hvcC` / Annex-B sets) all of the first three stages run inside the
+decoder factory, so a refusal is a construction error — the point where
+`oxideav_pipeline::make_decoder_with` moves on to the next
+implementation. Sets that only arrive in the stream are judged on the
+packet that carries them.
 
 Errors reported by VT's output callbacks surface once — at the end of
 the `send_packet` / `send_frame` that caused them, at `flush`, or from
@@ -118,10 +140,48 @@ Users who want to force the pure-Rust path globally can pass `--no-hwaccel` to t
 | ProRes       | hardware          | hardware          | wired (≈ 52 dB PSNR_Y)  |
 | JPEG (MJPEG) | hardware (4:2:0 + grey scans; others fall back) | hardware | wired (58–73 dB vs the pure-Rust decode) |
 | MPEG-2       | hardware          | — (no VT encoder) | wired (≈ 61 dB PSNR_Y, decode-only) |
-| VP9          | hardware (M1+)    | — (no VT encoder) | wired (decode-only)     |
+| VP9          | hardware, after the supplemental-decoder request (macOS 11+) | — (no VT encoder) | wired (decode-only, `vpcC` extension atom; bit-exact on the vendored streams) |
 | MPEG-4 Pt 2  | hardware          | — (no VT encoder) | wired (decode-only, no B-VOPs, VOL→ESDS extension atoms, ≈ 72 dB PSNR_Y) |
 | AV1          | hardware (M3+) / VT-internal SW elsewhere | hardware (M3+) | decode wired (av1C extension-atom); encode roadmap |
 | VVC (H.266)  | hardware (M3+, macOS 26+) / VT-internal SW elsewhere | — (no VT VVC compression session yet) | decode wired (H.264 / HEVC path + vvcC extension-atom) |
+
+## Supplemental decoders (VP9, AV1)
+
+VideoToolbox keeps some decoders out of a process until it asks for
+them. `VideoToolbox/VTUtilities.h` declares the request:
+
+```c
+void VTRegisterSupplementalVideoDecoderIfAvailable( CMVideoCodecType codecType )
+    API_AVAILABLE(macos(11.0), ios(26.2), tvos(26.2), visionos(26.2)) API_UNAVAILABLE(watchos);
+```
+
+> This call will register a video decoder for the provided
+> CMVideoCodecType if such a decoder is present on the system but not
+> registered by default.
+
+The bridge makes that request for `'vp09'` and `'av01'`:
+
+* **lazily, once per process and codec type** — before the first
+  decoder session for that type is created and before
+  `hardware_decode_supported` probes it, never at library load or in
+  `register()`;
+* **optionally** — the symbol is looked up at run time; on systems
+  that do not export it (macOS before 11.0, iOS-family systems before
+  26.2) nothing is called and nothing fails, sessions are created as
+  before;
+* for no other codec type.
+
+`oxideav_videotoolbox::hardware_decode_supported(codec_type)` wraps
+`VTIsHardwareDecodeSupported` (`VTDecompressionSession.h`) behind the
+same request, so a capability probe and a session see the same
+decoders.
+
+Measured on an Apple M5 Max, macOS 26.6: VP9 reports *not supported*
+before the request and *supported* after it, and session creation goes
+from `kVTCouldNotFindVideoDecoderErr` to a working (also
+hardware-required) session — 1080p at about 450–500 frames/s through
+the bridge. AV1 is already offered without the request on that
+machine; the request changes nothing there.
 
 ## Encoder knobs
 
@@ -335,11 +395,14 @@ DecoderSpecificInfo, Matroska CodecPrivate) are used when
 path requires the configuration record out-of-band, the bridge harvests the leading non-VCL configuration
 prefix from the first packet and supplies it through
 `kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms`: an
-ISO/IEC 14496-1 ESDS blob keyed `"esds"` for MPEG-4 Part 2, a `vpcC`
-record for VP9 and an `av1C` record for AV1. VVC goes the same way:
-CoreMedia has no "create from parameter sets" for it, so the description
-gets the container's `vvcC` record, or one built from the parameter sets
-once they differ.
+ISO/IEC 14496-1 ESDS blob keyed `"esds"` for MPEG-4 Part 2, an `av1C`
+record for AV1, and a `vpcC` record for VP9 (profile, bit depth,
+sampling, range and matrix from the key frame's header; level from the
+picture size). A VP9 stream entered on an inter frame has no record and
+reports `Error::Unsupported`. VVC goes the same way: CoreMedia has no
+"create from parameter sets" for it, so the description gets the
+container's `vvcC` record, or one built from the parameter sets once
+they differ.
 The public `blob`
 module exposes the NAL / OBU walkers and config-record builders these
 paths use.

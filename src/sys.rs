@@ -15,7 +15,7 @@
 
 use dlsym::Library;
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 // ─────────────────────────── opaque CF/CM/CV/VT types ─────────────────────────
 
@@ -282,6 +282,21 @@ pub type FnVTCompressionSessionInvalidate = unsafe extern "C" fn(session: VTComp
 pub type FnVTCompressionSessionPrepareToEncodeFrames =
     unsafe extern "C" fn(session: VTCompressionSessionRef) -> OSStatus;
 
+/// `VTRegisterSupplementalVideoDecoderIfAvailable(codecType)` — declared in
+/// `VideoToolbox/VTUtilities.h` as
+/// `void VTRegisterSupplementalVideoDecoderIfAvailable( CMVideoCodecType codecType )`,
+/// `API_AVAILABLE(macos(11.0), ios(26.2), tvos(26.2), visionos(26.2))`.
+/// `CMVideoCodecType` is a `FourCharCode` (`u32`). Resolved optionally —
+/// see [`Vtable::vt_register_supplemental_decoder`].
+pub type FnVTRegisterSupplementalVideoDecoderIfAvailable = unsafe extern "C" fn(codec_type: u32);
+
+/// `VTIsHardwareDecodeSupported(codecType)` — declared in
+/// `VideoToolbox/VTDecompressionSession.h` as
+/// `Boolean VTIsHardwareDecodeSupported( CMVideoCodecType codecType )`,
+/// `API_AVAILABLE(macos(10.13), ios(11.0), tvos(11.0), visionos(1.0))`.
+/// `Boolean` is `unsigned char`. Resolved optionally.
+pub type FnVTIsHardwareDecodeSupported = unsafe extern "C" fn(codec_type: u32) -> u8;
+
 pub type FnVTSessionSetProperty = unsafe extern "C" fn(
     session: *mut c_void,
     property_key: CFStringRef,
@@ -542,6 +557,16 @@ pub struct Vtable {
     pub vt_comp_invalidate: FnVTCompressionSessionInvalidate,
     pub vt_comp_prepare: FnVTCompressionSessionPrepareToEncodeFrames,
     pub vt_session_set_property: FnVTSessionSetProperty,
+    /// `VTRegisterSupplementalVideoDecoderIfAvailable`, or `None` when the
+    /// running system does not export it (macOS before 11.0, iOS-family
+    /// systems before 26.2). Absence is not an error: no supplemental
+    /// decoder is requested and session creation behaves as it always did.
+    /// Call it through [`ensure_supplemental_decoder`], never directly.
+    pub vt_register_supplemental_decoder: Option<FnVTRegisterSupplementalVideoDecoderIfAvailable>,
+    /// `VTIsHardwareDecodeSupported`, or `None` when the running system
+    /// does not export it (macOS before 10.13, iOS before 11.0). Call it
+    /// through [`hardware_decode_supported`].
+    pub vt_is_hw_decode_supported: Option<FnVTIsHardwareDecodeSupported>,
     // CM
     pub cm_sample_create_ready: FnCMSampleBufferCreateReady,
     pub cm_sample_get_data_buffer: FnCMSampleBufferGetDataBuffer,
@@ -687,6 +712,23 @@ fn load_vtable() -> Result<Vtable, String> {
         }};
     }
 
+    // Entry points that newer systems export and older ones do not. A
+    // missing symbol is the documented "not available here" answer, so it
+    // must not fail the vtable load.
+    //
+    // SAFETY: each type is the header signature of the named symbol
+    // (`VTUtilities.h`, `VTDecompressionSession.h`); `vt` moves into the
+    // returned `Vtable` next to the pointers.
+    let (vt_register_supplemental_decoder, vt_is_hw_decode_supported) = unsafe {
+        (
+            optional_symbol::<FnVTRegisterSupplementalVideoDecoderIfAvailable>(
+                &vt,
+                "VTRegisterSupplementalVideoDecoderIfAvailable",
+            ),
+            optional_symbol::<FnVTIsHardwareDecodeSupported>(&vt, "VTIsHardwareDecodeSupported"),
+        )
+    };
+
     Ok(Vtable {
         vt_decomp_create: sym!(
             vt,
@@ -744,6 +786,8 @@ fn load_vtable() -> Result<Vtable, String> {
             FnVTCompressionSessionPrepareToEncodeFrames
         ),
         vt_session_set_property: sym!(vt, "VTSessionSetProperty", FnVTSessionSetProperty),
+        vt_register_supplemental_decoder,
+        vt_is_hw_decode_supported,
         cm_sample_create_ready: sym!(cm, "CMSampleBufferCreateReady", FnCMSampleBufferCreateReady),
         cm_sample_get_data_buffer: sym!(
             cm,
@@ -923,6 +967,129 @@ fn load_vtable() -> Result<Vtable, String> {
     })
 }
 
+/// Resolve `name` from `lib` as `T`, mapping every failure (symbol not
+/// exported by this OS version, null address) to `None`.
+///
+/// # Safety
+/// `T` must be the header-declared C signature of `name`, and `lib` must
+/// stay loaded for as long as the returned pointer is used (the
+/// [`Vtable`] stores both side by side).
+unsafe fn optional_symbol<T: dlsym::SymbolType>(lib: &Library, name: &str) -> Option<T> {
+    // SAFETY: forwarded to the caller, see above.
+    unsafe { lib.get::<T>(name).ok().map(|s| s.into_inner()) }
+}
+
+// ─────────────────────── supplemental video decoders ──────────────────────────
+
+/// `kCMVideoCodecType_VP9` (`'vp09'`), `CoreMedia/CMFormatDescription.h`.
+pub const K_CM_VIDEO_CODEC_TYPE_VP9: u32 = 0x7670_3039;
+/// `kCMVideoCodecType_AV1` (`'av01'`), `CoreMedia/CMFormatDescription.h`.
+pub const K_CM_VIDEO_CODEC_TYPE_AV1: u32 = 0x6176_3031;
+
+/// Codec types this crate asks VideoToolbox to register a supplemental
+/// decoder for before it probes or creates a decoder for them.
+///
+/// `VTUtilities.h` documents the request as registering "a video decoder
+/// for the provided CMVideoCodecType if such a decoder is present on the
+/// system but not registered by default", and as a no-op otherwise, so
+/// listing a type here is harmless on systems where its decoder is
+/// already registered or does not exist.
+pub const SUPPLEMENTAL_DECODER_CODEC_TYPES: [u32; 2] =
+    [K_CM_VIDEO_CODEC_TYPE_VP9, K_CM_VIDEO_CODEC_TYPE_AV1];
+
+/// What [`ensure_supplemental_decoder`] did for a codec type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SupplementalDecoder {
+    /// The codec type is not one the crate requests a supplemental
+    /// decoder for; nothing was called.
+    NotApplicable,
+    /// The framework or its registration entry point is missing on this
+    /// system; nothing was called.
+    Unavailable,
+    /// The registration request has been made in this process (by this
+    /// call or an earlier one). The request returns nothing, so this does
+    /// not say a decoder exists — probe with [`hardware_decode_supported`]
+    /// or create a session.
+    Requested,
+}
+
+/// Once-per-codec-type gate around the registration request.
+///
+/// The lock is held across the framework call so a second thread asking
+/// for the same codec type returns only after the request has completed.
+struct SupplementalRequests {
+    done: Mutex<Vec<u32>>,
+}
+
+impl SupplementalRequests {
+    const fn new() -> Self {
+        Self {
+            done: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn ensure(
+        &self,
+        register: Option<FnVTRegisterSupplementalVideoDecoderIfAvailable>,
+        codec_type: u32,
+    ) -> SupplementalDecoder {
+        if !SUPPLEMENTAL_DECODER_CODEC_TYPES.contains(&codec_type) {
+            return SupplementalDecoder::NotApplicable;
+        }
+        let Some(register) = register else {
+            return SupplementalDecoder::Unavailable;
+        };
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        if !done.contains(&codec_type) {
+            // SAFETY: `register` was resolved under the name
+            // `VTRegisterSupplementalVideoDecoderIfAvailable` with its
+            // header signature `void (CMVideoCodecType)`; it takes a plain
+            // four-character code and has no other preconditions.
+            unsafe { register(codec_type) };
+            done.push(codec_type);
+        }
+        SupplementalDecoder::Requested
+    }
+}
+
+static SUPPLEMENTAL_REQUESTS: SupplementalRequests = SupplementalRequests::new();
+
+/// Ask VideoToolbox, once per process and codec type, to register its
+/// supplemental decoder for `codec_type` when it has one.
+///
+/// Lazy by design: nothing happens at library load or at
+/// `register()`; every decoder-session creation and every capability
+/// probe for a type in [`SUPPLEMENTAL_DECODER_CODEC_TYPES`] passes through
+/// here first. Never fails — on systems without the entry point the
+/// result is [`SupplementalDecoder::Unavailable`] and the caller proceeds
+/// exactly as before.
+pub fn ensure_supplemental_decoder(codec_type: u32) -> SupplementalDecoder {
+    if !SUPPLEMENTAL_DECODER_CODEC_TYPES.contains(&codec_type) {
+        return SupplementalDecoder::NotApplicable;
+    }
+    let register = match vtable() {
+        Ok(vt) => vt.vt_register_supplemental_decoder,
+        Err(_) => None,
+    };
+    SUPPLEMENTAL_REQUESTS.ensure(register, codec_type)
+}
+
+/// Whether this system reports hardware decode support for `codec_type`
+/// (`VTIsHardwareDecodeSupported`), asked after the supplemental-decoder
+/// request for that type has been made.
+///
+/// `None` when the framework or the probe entry point is unavailable.
+/// `Some(true)` "does not guarantee that hardware decode resources will
+/// be available at all times" (`VTDecompressionSession.h`).
+pub fn hardware_decode_supported(codec_type: u32) -> Option<bool> {
+    let probe = vtable().ok()?.vt_is_hw_decode_supported?;
+    ensure_supplemental_decoder(codec_type);
+    // SAFETY: resolved under the name `VTIsHardwareDecodeSupported` with
+    // its header signature `Boolean (CMVideoCodecType)`.
+    Some(unsafe { probe(codec_type) } != 0)
+}
+
 #[cfg(target_os = "macos")]
 fn open(path: &str) -> Result<Library, String> {
     // SAFETY: dlopen on a fixed system framework path with no init
@@ -969,8 +1136,37 @@ pub const K_VT_VIDEO_DECODER_UNSUPPORTED_DATA_FORMAT_ERR: OSStatus = -12910;
 pub const K_VT_VIDEO_DECODER_NOT_AVAILABLE_NOW_ERR: OSStatus = -12913;
 pub const K_VT_VIDEO_ENCODER_NOT_AVAILABLE_NOW_ERR: OSStatus = -12915;
 pub const K_VT_FORMAT_DESCRIPTION_CHANGE_NOT_SUPPORTED_ERR: OSStatus = -12916;
+pub const K_VT_INVALID_SESSION_ERR: OSStatus = -12903;
+pub const K_VT_ALLOCATION_FAILED_ERR: OSStatus = -12904;
+pub const K_VT_COULD_NOT_CREATE_INSTANCE_ERR: OSStatus = -12907;
+pub const K_VT_VIDEO_DECODER_MALFUNCTION_ERR: OSStatus = -12911;
+pub const K_VT_VIDEO_DECODER_AUTHORIZATION_ERR: OSStatus = -12210;
+pub const K_VT_VIDEO_DECODER_REMOVED_ERR: OSStatus = -17690;
+pub const K_VT_SESSION_MALFUNCTION_ERR: OSStatus = -17691;
+pub const K_VT_VIDEO_DECODER_REFERENCE_MISSING_ERR: OSStatus = -17694;
+pub const K_VT_VIDEO_DECODER_CALLBACK_MESSAGING_ERR: OSStatus = -17695;
+pub const K_VT_VIDEO_DECODER_UNKNOWN_ERR: OSStatus = -17696;
 pub const K_VT_VIDEO_DECODER_NEEDS_ROSETTA_ERR: OSStatus = -17692;
 pub const K_VT_VIDEO_ENCODER_NEEDS_ROSETTA_ERR: OSStatus = -17693;
+
+// CoreMedia statuses a format description is refused with
+// (`CMFormatDescription.h`, `CMFormatDescriptionBridge.h`) and the
+// allocation failures of the buffer types the decoders build
+// (`CMBlockBuffer.h`, `CMSampleBuffer.h`).
+pub const K_CM_BLOCK_BUFFER_STRUCTURE_ALLOCATION_FAILED_ERR: OSStatus = -12700;
+pub const K_CM_BLOCK_BUFFER_BLOCK_ALLOCATION_FAILED_ERR: OSStatus = -12701;
+pub const K_CM_FORMAT_DESCRIPTION_ERROR_INVALID_PARAMETER: OSStatus = -12710;
+pub const K_CM_FORMAT_DESCRIPTION_ERROR_ALLOCATION_FAILED: OSStatus = -12711;
+pub const K_CM_FORMAT_DESCRIPTION_BRIDGE_ERROR_INVALID_PARAMETER: OSStatus = -12712;
+pub const K_CM_FORMAT_DESCRIPTION_BRIDGE_ERROR_ALLOCATION_FAILED: OSStatus = -12713;
+pub const K_CM_FORMAT_DESCRIPTION_BRIDGE_ERROR_INVALID_SERIALIZED_SAMPLE_DESCRIPTION: OSStatus =
+    -12714;
+pub const K_CM_FORMAT_DESCRIPTION_BRIDGE_ERROR_INVALID_FORMAT_DESCRIPTION: OSStatus = -12715;
+pub const K_CM_FORMAT_DESCRIPTION_BRIDGE_ERROR_INCOMPATIBLE_FORMAT_DESCRIPTION: OSStatus = -12716;
+pub const K_CM_FORMAT_DESCRIPTION_BRIDGE_ERROR_UNSUPPORTED_SAMPLE_DESCRIPTION_FLAVOR: OSStatus =
+    -12717;
+pub const K_CM_FORMAT_DESCRIPTION_BRIDGE_ERROR_INVALID_SLICE: OSStatus = -12719;
+pub const K_CM_SAMPLE_BUFFER_ERROR_ALLOCATION_FAILED: OSStatus = -12730;
 
 /// Translate a non-zero `OSStatus` / `CVReturn` from the frameworks this
 /// crate binds into the symbolic constant name its public header
@@ -1040,6 +1236,13 @@ pub fn os_status_name(status: OSStatus) -> Option<&'static str> {
         // CoreMedia/CMFormatDescription.h
         -12710 => "kCMFormatDescriptionError_InvalidParameter",
         -12711 => "kCMFormatDescriptionError_AllocationFailed",
+        -12712 => "kCMFormatDescriptionBridgeError_InvalidParameter",
+        -12713 => "kCMFormatDescriptionBridgeError_AllocationFailed",
+        -12714 => "kCMFormatDescriptionBridgeError_InvalidSerializedSampleDescription",
+        -12715 => "kCMFormatDescriptionBridgeError_InvalidFormatDescription",
+        -12716 => "kCMFormatDescriptionBridgeError_IncompatibleFormatDescription",
+        -12717 => "kCMFormatDescriptionBridgeError_UnsupportedSampleDescriptionFlavor",
+        -12719 => "kCMFormatDescriptionBridgeError_InvalidSlice",
         -12718 => "kCMFormatDescriptionError_ValueNotAvailable",
         // CoreMedia/CMSampleBuffer.h
         -12730 => "kCMSampleBufferError_AllocationFailed",
@@ -1296,6 +1499,108 @@ mod tests {
     #[test]
     fn vtable_resolves() {
         vtable().expect("vtable load");
+    }
+
+    /// The optional resolver answers `None` for a symbol the framework
+    /// does not export (the shape an older OS presents) instead of
+    /// failing, and `Some` for one it does.
+    #[test]
+    fn optional_symbol_absent_and_present() {
+        let fw = framework().expect("framework load");
+        // SAFETY: the first name does not exist; the second is resolved
+        // with its header signature and never called.
+        let missing = unsafe {
+            optional_symbol::<FnVTRegisterSupplementalVideoDecoderIfAvailable>(
+                &fw.video_toolbox,
+                "VTOxideAVNoSuchSupplementalEntryPoint",
+            )
+        };
+        assert!(missing.is_none());
+        let present = unsafe {
+            optional_symbol::<FnVTDecompressionSessionInvalidate>(
+                &fw.video_toolbox,
+                "VTDecompressionSessionInvalidate",
+            )
+        };
+        assert!(present.is_some());
+    }
+
+    static FAKE_REGISTER_CALLS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+    unsafe extern "C" fn fake_register(codec_type: u32) {
+        FAKE_REGISTER_CALLS.lock().unwrap().push(codec_type);
+    }
+
+    /// The gate calls the entry point exactly once per listed codec type,
+    /// never for an unlisted one, and never when the entry point is
+    /// missing — in which case it reports `Unavailable` and a later call
+    /// with the entry point present still registers.
+    #[test]
+    fn supplemental_gate_once_per_codec_type() {
+        let gate = SupplementalRequests::new();
+        let vp9 = K_CM_VIDEO_CODEC_TYPE_VP9;
+        let av1 = K_CM_VIDEO_CODEC_TYPE_AV1;
+        let h264 = u32::from_be_bytes(*b"avc1");
+
+        assert_eq!(gate.ensure(None, vp9), SupplementalDecoder::Unavailable);
+        assert_eq!(gate.ensure(None, h264), SupplementalDecoder::NotApplicable);
+        assert!(FAKE_REGISTER_CALLS.lock().unwrap().is_empty());
+
+        let f = Some(fake_register as FnVTRegisterSupplementalVideoDecoderIfAvailable);
+        assert_eq!(gate.ensure(f, vp9), SupplementalDecoder::Requested);
+        assert_eq!(gate.ensure(f, vp9), SupplementalDecoder::Requested);
+        assert_eq!(gate.ensure(f, h264), SupplementalDecoder::NotApplicable);
+        assert_eq!(*FAKE_REGISTER_CALLS.lock().unwrap(), [vp9]);
+        assert_eq!(gate.ensure(f, av1), SupplementalDecoder::Requested);
+        assert_eq!(gate.ensure(f, av1), SupplementalDecoder::Requested);
+        assert_eq!(*FAKE_REGISTER_CALLS.lock().unwrap(), [vp9, av1]);
+    }
+
+    /// Concurrent first requests collapse into one framework call.
+    #[test]
+    fn supplemental_gate_is_race_free() {
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        unsafe extern "C" fn counting(_codec_type: u32) {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let gate = SupplementalRequests::new();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    gate.ensure(
+                        Some(counting as FnVTRegisterSupplementalVideoDecoderIfAvailable),
+                        K_CM_VIDEO_CODEC_TYPE_VP9,
+                    )
+                });
+            }
+        });
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// The process-wide entry never errors or panics, whichever way the
+    /// running system answers, and is idempotent.
+    #[test]
+    fn ensure_supplemental_decoder_degrades_cleanly() {
+        let vt = vtable().expect("vtable load");
+        let expected = if vt.vt_register_supplemental_decoder.is_some() {
+            SupplementalDecoder::Requested
+        } else {
+            SupplementalDecoder::Unavailable
+        };
+        for codec_type in SUPPLEMENTAL_DECODER_CODEC_TYPES {
+            assert_eq!(ensure_supplemental_decoder(codec_type), expected);
+            assert_eq!(ensure_supplemental_decoder(codec_type), expected);
+            // Probe result is host-dependent; only its availability is
+            // tied to the symbol.
+            assert_eq!(
+                hardware_decode_supported(codec_type).is_some(),
+                vt.vt_is_hw_decode_supported.is_some()
+            );
+        }
+        assert_eq!(
+            ensure_supplemental_decoder(u32::from_be_bytes(*b"jpeg")),
+            SupplementalDecoder::NotApplicable
+        );
     }
 
     /// `CMTime::make` produces a valid time; `CMTime::invalid()` is the

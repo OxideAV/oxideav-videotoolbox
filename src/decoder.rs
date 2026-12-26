@@ -62,7 +62,10 @@ use oxideav_core::{
 };
 
 use crate::blob;
-use crate::encoder::{HardwareMode, build_hw_spec_dict, parse_hardware_mode, vt_error};
+use crate::encoder::{
+    HardwareMode, build_hw_spec_dict, cm_format_error, parse_hardware_mode, vt_decode_error,
+    vt_error, vt_session_error,
+};
 use crate::nalparse::{
     BitReader, H264PocState, H264Pps, H264Sps, HevcPocState, HevcPps, HevcSps, VvcPocState, VvcSps,
     h264_slice_info, has_mmco5, hevc_slice_info, vvc_picture_info, vvc_pps_ids,
@@ -583,7 +586,9 @@ struct CallbackState {
     /// the buffer's `(width, height)` and the sequence stamp they were
     /// submitted with.
     frames: VecDeque<Delivered>,
-    error: Option<String>,
+    /// Typed at the point of failure, so the status's meaning is not
+    /// lost on the way out of the callback.
+    error: Option<Error>,
     /// Status saying the session is gone (see `sys::is_session_lost`).
     lost: Option<i32>,
 }
@@ -624,10 +629,7 @@ unsafe extern "C" fn decomp_callback(
         return;
     }
     if status != K_OS_STATUS_NO_ERROR {
-        guard.error = Some(format!(
-            "VT decode callback: OSStatus {}",
-            sys::describe_os_status(status)
-        ));
+        guard.error = Some(vt_decode_error("VT decode callback", status));
         return;
     }
     if image_buffer.is_null() {
@@ -637,17 +639,14 @@ unsafe extern "C" fn decomp_callback(
     let vt = match sys::vtable() {
         Ok(v) => v,
         Err(e) => {
-            guard.error = Some(format!("vtable in callback: {e}"));
+            guard.error = Some(Error::unsupported(format!("vtable in callback: {e}")));
             return;
         }
     };
 
     let ret = unsafe { (vt.cv_pb_lock)(image_buffer, K_CV_PIXEL_BUFFER_LOCK_FLAGS_READ_ONLY) };
     if ret != 0 {
-        guard.error = Some(format!(
-            "CVPixelBufferLockBaseAddress: {}",
-            sys::describe_os_status(ret)
-        ));
+        guard.error = Some(vt_decode_error("CVPixelBufferLockBaseAddress", ret));
         return;
     }
     let frame = unsafe { pixbuf::pixel_buffer_to_frame(vt, image_buffer) };
@@ -662,7 +661,9 @@ unsafe extern "C" fn decomp_callback(
                 .then_some(presentation_time_stamp.value);
             guard.frames.push_back((f, label, dims, seq));
         }
-        Err(e) => guard.error = Some(e),
+        // A picture in a layout the bridge cannot hand on: this decoder
+        // cannot serve the stream.
+        Err(e) => guard.error = Some(Error::unsupported(e)),
     }
 }
 
@@ -724,7 +725,7 @@ fn create_vt_session(
     unsafe { (vt.cf_release)(pixel_fmt_num) };
 
     if status != K_OS_STATUS_NO_ERROR {
-        Err(vt_error("VTDecompressionSessionCreate", status))
+        Err(vt_session_error("VTDecompressionSessionCreate", status))
     } else {
         Ok(session)
     }
@@ -751,7 +752,9 @@ fn submit_access_unit(
     let data_copy = unsafe {
         let ptr = libc_malloc(avcc_len);
         if ptr.is_null() {
-            return Err(Error::other("malloc for CMBlockBuffer data failed"));
+            return Err(Error::resource_exhausted(
+                "malloc for CMBlockBuffer data failed",
+            ));
         }
         let mut at = ptr as *mut u8;
         for nal in nal_units {
@@ -1184,6 +1187,35 @@ fn vvcc_atom(params: &ParamSets) -> Vec<u8> {
     record
 }
 
+/// Check the sequence parameter sets of `ps` against the stream syntax
+/// (`oxideav-bitstream`), without calling the OS.
+///
+/// A set that is truncated or carries an out-of-range syntax element is
+/// `InvalidData`. A set the parser declines only because it uses a tool
+/// the parser does not model is passed on — VideoToolbox is the judge of
+/// what it can decode.
+#[doc(hidden)]
+pub fn validate_param_sets(codec: NalCodec, ps: &ParamSets) -> Result<()> {
+    use oxideav_bitstream::BitstreamError;
+    for sps in &ps.sets[1] {
+        let verdict = match codec {
+            NalCodec::H264 => oxideav_bitstream::h264::parse_sps_nal(sps).map(|_| ()),
+            NalCodec::Hevc => oxideav_bitstream::hevc::parse_sps_nal(sps).map(|_| ()),
+            NalCodec::Vvc => oxideav_bitstream::h266::parse_sps(sps).map(|_| ()),
+        };
+        match verdict {
+            Ok(()) | Err(BitstreamError::Unsupported(_)) => {}
+            Err(e) => {
+                return Err(Error::invalid(format!(
+                    "videotoolbox: {} sequence parameter set: {e}",
+                    codec.id()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 // ─────────────────────────── Shared NAL-stream decoder ───────────────────────
 
 /// The H.264 / HEVC / VVC decoder core (see the module docs).
@@ -1411,7 +1443,17 @@ impl NalVtDecoder {
             }
         };
         if st != K_OS_STATUS_NO_ERROR {
-            return Err(vt_error(call, st));
+            return Err(match cm_format_error(call, st) {
+                // The sets passed the syntax check, so a "bad
+                // description" answer here is this system declining
+                // them, not proof the stream is broken: another decoder
+                // gets to try.
+                Error::InvalidData(msg) => Error::unsupported(format!(
+                    "{msg} (parameter sets are syntactically valid; \
+                     VideoToolbox does not take them)"
+                )),
+                e => e,
+            });
         }
         Ok(fmt_desc)
     }
@@ -1443,6 +1485,9 @@ impl NalVtDecoder {
         if live && self.session_params.sets == self.params.sets {
             return Ok(());
         }
+        // Refuse sets the stream syntax itself rules out before the OS
+        // sees them (typed, and the same answer on every host).
+        validate_param_sets(self.codec, &self.params)?;
         let vt = sys::vtable().map_err(|e| Error::unsupported(format!("videotoolbox: {e}")))?;
         let fmt_desc = self.create_format_description(vt)?;
         if live {
@@ -1559,7 +1604,10 @@ impl NalVtDecoder {
                 self.teardown_session();
             }
             self.pull_frames();
-            return Err(vt_error("VTDecompressionSessionDecodeFrame", status));
+            return Err(vt_decode_error(
+                "VTDecompressionSessionDecodeFrame",
+                status,
+            ));
         }
         self.resync = false;
         Ok(())
@@ -1613,9 +1661,9 @@ impl NalVtDecoder {
             let target = self.target.unwrap_or(native);
             let Some(mut frame) = pixbuf::deliver_as(f, native, target) else {
                 if let Ok(mut g) = self.state.lock() {
-                    g.error = Some(format!(
+                    g.error = Some(Error::unsupported(format!(
                         "VideoToolbox delivered {native:?} frames but the stream is labelled {target:?}"
-                    ));
+                    )));
                 }
                 continue;
             };
@@ -1697,19 +1745,7 @@ impl NalVtDecoder {
     /// Error recorded by the output callback since the last check
     /// (taken, so one bad access unit does not latch the session).
     fn take_error(&self) -> Option<Error> {
-        self.state
-            .lock()
-            .ok()
-            .and_then(|mut g| g.error.take())
-            .map(|e| {
-                if e.contains("kVTVideoDecoderUnsupportedDataFormatErr")
-                    || e.contains("kVTPixelTransferNotSupportedErr")
-                {
-                    Error::unsupported(e)
-                } else {
-                    Error::other(e)
-                }
-            })
+        self.state.lock().ok().and_then(|mut g| g.error.take())
     }
 }
 

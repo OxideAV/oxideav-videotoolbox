@@ -31,17 +31,17 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
-use oxideav_bitstream::vp9::Vp9UncompressedHeader;
 use oxideav_core::{
     CodecId, CodecParameters, ColorRange, ColorSignal, Decoder, Encoder, Error, Frame, Packet,
     PixelFormat, Result, VideoFrame,
 };
 
 use crate::encoder::{
-    Encoded, HardwareMode, TICKS_PER_SECOND, build_hw_spec_dict, frame_duration_us, frame_time,
-    i420_to_nv12_pixel_buffer, input_pixel_format, parse_constant_bit_rate, parse_data_rate_limits,
-    parse_hardware_mode, parse_keyframe_interval, parse_keyframe_interval_duration,
-    resolve_expected_frame_rate, vt_error,
+    Encoded, HardwareMode, TICKS_PER_SECOND, build_hw_spec_dict, cm_format_error,
+    frame_duration_us, frame_time, i420_to_nv12_pixel_buffer, input_pixel_format,
+    parse_constant_bit_rate, parse_data_rate_limits, parse_hardware_mode, parse_keyframe_interval,
+    parse_keyframe_interval_duration, resolve_expected_frame_rate, vt_decode_error, vt_error,
+    vt_session_error,
 };
 use crate::nalparse::layout_label;
 use crate::pixbuf;
@@ -74,7 +74,8 @@ struct DecCallbackState {
     /// back and the buffer's `(width, height)` (see
     /// `pixbuf::pixel_buffer_to_frame`).
     frames: VecDeque<(VideoFrame, PixelFormat, (u32, u32))>,
-    error: Option<String>,
+    /// Typed at the point of failure.
+    error: Option<Error>,
     /// Status saying the session is gone (see `sys::is_session_lost`).
     lost: Option<i32>,
 }
@@ -110,10 +111,7 @@ unsafe extern "C" fn dec_callback(
         return;
     }
     if status != K_OS_STATUS_NO_ERROR {
-        guard.error = Some(format!(
-            "VT blob-decode callback: OSStatus {}",
-            sys::describe_os_status(status)
-        ));
+        guard.error = Some(vt_decode_error("VT blob-decode callback", status));
         return;
     }
     if image_buffer.is_null() {
@@ -123,17 +121,14 @@ unsafe extern "C" fn dec_callback(
     let vt = match sys::vtable() {
         Ok(v) => v,
         Err(e) => {
-            guard.error = Some(format!("vtable in blob callback: {e}"));
+            guard.error = Some(Error::unsupported(format!("vtable in blob callback: {e}")));
             return;
         }
     };
 
     let ret = unsafe { (vt.cv_pb_lock)(image_buffer, K_CV_PIXEL_BUFFER_LOCK_FLAGS_READ_ONLY) };
     if ret != 0 {
-        guard.error = Some(format!(
-            "CVPixelBufferLockBaseAddress: {}",
-            sys::describe_os_status(ret)
-        ));
+        guard.error = Some(vt_decode_error("CVPixelBufferLockBaseAddress", ret));
         return;
     }
 
@@ -154,7 +149,7 @@ unsafe extern "C" fn dec_callback(
                 .then_some(presentation_time_stamp.value);
             guard.frames.push_back((f, label, dims));
         }
-        Err(e) => guard.error = Some(e),
+        Err(e) => guard.error = Some(Error::unsupported(e)),
     }
 }
 
@@ -1430,32 +1425,58 @@ pub fn jpeg_sof_size(data: &[u8]) -> Option<(usize, usize)> {
 
 /// Uncompressed header of a VP9 key frame (§6.2, read with
 /// `oxideav-bitstream`); the first frame of a superframe (Annex B) is
-/// the one inspected. `None` for inter / intra-only frames.
-fn vp9_key_frame_header(chunk: &[u8]) -> Option<Vp9UncompressedHeader> {
+/// the one inspected. `None` for inter / intra-only / show-existing
+/// frames.
+fn vp9_key_frame_header(chunk: &[u8]) -> Option<oxideav_bitstream::vp9::Vp9UncompressedHeader> {
     let frame = *oxideav_bitstream::vp9::frame::split_superframe(chunk).first()?;
     let h = oxideav_bitstream::vp9::parse_uncompressed_header(frame).ok()?;
     (h.frame_type == 0 && !h.show_existing_frame).then_some(h)
 }
 
-/// VP9 `color_space` (§7.2.2) as an H.273 matrix-coefficients code
-/// point.
-fn vp9_matrix(color_space: u8) -> u8 {
-    match color_space {
-        1 => 5, // CS_BT_601
-        2 => 1, // CS_BT_709
-        3 => 6, // CS_SMPTE_170
-        4 => 7, // CS_SMPTE_240
-        5 => 9, // CS_BT_2020
-        7 => 0, // CS_RGB
-        _ => 2,
-    }
+/// The `vpcC` configuration record for the key frame leading `chunk`,
+/// or `None` when the chunk does not start with a key frame or its
+/// sampling has no code in the record.
+fn vp9_config_record_for(chunk: &[u8]) -> Option<Vec<u8>> {
+    let h = vp9_key_frame_header(chunk)?;
+    build_vp9_config_record(&Vp9ConfigFields {
+        profile: h.profile,
+        bit_depth: h.bit_depth,
+        color_space: h.color_space,
+        full_range: h.color_range,
+        subsampling_x: h.subsampling_x,
+        subsampling_y: h.subsampling_y,
+        width: h.frame_width,
+        height: h.frame_height,
+    })
 }
 
-/// `vp09` level (× 10) whose `MaxLumaPictureSize` and maximum dimension
-/// (VP9 Annex A) fit a `width × height` picture. The sample rate is not
-/// known here, so this is the lowest candidate.
-fn vp9_level(width: u32, height: u32) -> u8 {
-    const LEVELS: [(u8, u32, u32); 9] = [
+/// Key-frame header facts (VP9 bitstream spec §6.2 / §7.2) the `vpcC`
+/// configuration record is built from.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Vp9ConfigFields {
+    pub profile: u8,
+    /// 8 / 10 / 12.
+    pub bit_depth: u8,
+    /// `color_space` code, §7.2 (0 unknown … 7 sRGB).
+    pub color_space: u8,
+    pub full_range: bool,
+    pub subsampling_x: bool,
+    pub subsampling_y: bool,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Lowest VP9 level whose picture limits hold a `width × height` picture,
+/// as the record's `level` value (level × 10: 1 → 10, 1.1 → 11, …).
+///
+/// Rows are `(level value, max luma picture size, max width and height)`
+/// from the VP9 levels table (`docs/video/vp9/webmproject-vp9-levels-testing.html`).
+/// The sample-rate and bitrate limits of a level need timing the
+/// elementary stream does not carry, so only the picture limits are
+/// applied. Pictures past level 6.2 report 6.2.
+fn vp9_level_for_picture(width: u32, height: u32) -> u8 {
+    const LEVELS: [(u8, u64, u32); 14] = [
         (10, 36_864, 512),
         (11, 73_728, 768),
         (20, 122_880, 960),
@@ -1463,42 +1484,79 @@ fn vp9_level(width: u32, height: u32) -> u8 {
         (30, 552_960, 2048),
         (31, 983_040, 2752),
         (40, 2_228_224, 4160),
+        (41, 2_228_224, 4160),
         (50, 8_912_896, 8384),
-        (60, 35_651_584, 16_832),
+        (51, 8_912_896, 8384),
+        (52, 8_912_896, 8384),
+        (60, 35_651_584, 16832),
+        (61, 35_651_584, 16832),
+        (62, 35_651_584, 16832),
     ];
-    let area = u64::from(width) * u64::from(height);
+    let samples = u64::from(width) * u64::from(height);
+    let side = width.max(height);
     LEVELS
         .iter()
-        .find(|&&(_, size, side)| area <= u64::from(size) && width.max(height) <= side)
-        .map_or(62, |&(level, ..)| level)
+        .find(|&&(_, max_samples, max_side)| samples <= max_samples && side <= max_side)
+        .map_or(62, |&(level, _, _)| level)
 }
 
-/// `vpcC` box body for the stream a key frame opens: the FullBox
-/// version / flags word, then the `VPCodecConfigurationRecord` of the
-/// VP Codec ISO Media File Format Binding — profile, level,
-/// `bitDepth(4) chromaSubsampling(3) videoFullRangeFlag(1)`, the three
-/// H.273 code points, and an empty initialisation-data field.
-fn build_vpcc_record(h: &Vp9UncompressedHeader) -> Vec<u8> {
-    // 4:2:0 is "vertical" (0) siting, the VP9 default.
-    let subsampling = match (h.subsampling_x, h.subsampling_y) {
-        (true, true) => 0,
+/// Matrix-coefficients code point for a VP9 `color_space` code (see
+/// [`build_vp9_config_record`] for the mapping).
+fn vp9_matrix_coefficients(color_space: u8) -> u8 {
+    match color_space {
+        1 => 5,
+        2 => 1,
+        3 => 6,
+        4 => 7,
+        5 => 9,
+        7 => 0,
+        _ => 2,
+    }
+}
+
+/// Build the VP9 sample-entry configuration record (`vpcC`, a version-1
+/// full box body) for a stream with the given key-frame facts.
+///
+/// Layout, 12 bytes: `version = 1`, 24-bit `flags = 0`, `profile`,
+/// `level`, one byte packing `bitDepth` (4 bits) · `chromaSubsampling`
+/// (3 bits) · `videoFullRangeFlag` (1 bit), `colourPrimaries`,
+/// `transferCharacteristics`, `matrixCoefficients`, and a 16-bit
+/// `codecIntializationDataSize = 0`.
+///
+/// VP9's header states one `color_space` code, which fixes the matrix
+/// only: BT.601 → 5, BT.709 → 1, SMPTE-170 → 6, SMPTE-240 → 7,
+/// BT.2020 → 9, sRGB → 0 (identity), unknown / reserved → 2
+/// (unspecified). Primaries and transfer stay 2 (unspecified).
+/// `chromaSubsampling` is 1 for 4:2:0, 2 for 4:2:2 and 3 for 4:4:4;
+/// 4:4:0 has no code and yields `None`.
+///
+/// The field packing and every code above were confirmed against the
+/// `vpcC` box a black-box muxer (`ffmpeg -c copy` into MP4) writes for
+/// the workspace's VP9 fixtures and for streams encoded with each colour
+/// space.
+#[doc(hidden)]
+pub fn build_vp9_config_record(f: &Vp9ConfigFields) -> Option<Vec<u8>> {
+    let chroma = match (f.subsampling_x, f.subsampling_y) {
+        (true, true) => 1u8,
         (true, false) => 2,
-        _ => 3,
+        (false, false) => 3,
+        (false, true) => return None,
     };
-    vec![
-        1,
+    let matrix = vp9_matrix_coefficients(f.color_space);
+    Some(vec![
+        1, // version
         0,
         0,
+        0, // flags
+        f.profile,
+        vp9_level_for_picture(f.width, f.height),
+        (f.bit_depth << 4) | (chroma << 1) | u8::from(f.full_range),
+        2, // colourPrimaries: unspecified
+        2, // transferCharacteristics: unspecified
+        matrix,
         0,
-        h.profile,
-        vp9_level(h.frame_width, h.frame_height),
-        (h.bit_depth << 4) | (subsampling << 1) | u8::from(h.color_range),
-        2, // colourPrimaries: VP9 does not signal them
-        2, // transferCharacteristics: likewise
-        vp9_matrix(h.color_space),
-        0,
-        0,
-    ]
+        0, // codecIntializationDataSize
+    ])
 }
 
 /// Coded picture size of the MPEG-2 sequence header in `unit` (ISO/IEC
@@ -1667,7 +1725,7 @@ pub(crate) fn create_video_format_description(
         unsafe { (vt.cf_release)(extensions) };
     }
     if st != K_OS_STATUS_NO_ERROR {
-        return Err(vt_error(
+        return Err(cm_format_error(
             &format!("CMVideoFormatDescriptionCreate (codec 0x{codec_type:08x})"),
             st,
         ));
@@ -1838,6 +1896,12 @@ impl BlobDecoder {
         }
         let vt = sys::vtable().map_err(|e| Error::unsupported(format!("videotoolbox: {e}")))?;
 
+        // VP9 / AV1: VideoToolbox only offers some decoders to processes
+        // that asked for them. Make that request (once per process and
+        // codec type, no-op for every other type and on systems without
+        // the entry point) before the session is created.
+        sys::ensure_supplemental_decoder(self.codec_type);
+
         // The configuration record goes along when there is one (MPEG-4
         // Part 2 ESDS, VP9 vpcC, AV1 av1C); JPEG, ProRes and MPEG-2 need
         // none.
@@ -1902,17 +1966,24 @@ impl BlobDecoder {
 
         if status != K_OS_STATUS_NO_ERROR {
             unsafe { (vt.cf_release)(fmt_desc) };
-            let call = format!(
+            let context = format!(
                 "VTDecompressionSessionCreate (codec 0x{:08x})",
                 self.codec_type
             );
-            // Nothing is decoded yet: what is "bad" is a kind of stream
-            // the decoder does not do, and another one may.
-            if status == sys::K_CODEC_BAD_DATA_ERR {
-                let status = sys::describe_os_status(status);
-                return Err(Error::unsupported(format!("{call}: OSStatus {status}")));
+            // A VP9 session is created from the configuration record of
+            // the stream's first key frame. Without one (the stream was
+            // entered on an inter frame, or its sampling has no record
+            // code) the refusal says nothing about the data being
+            // wrong — report "not here" so the caller can pick another
+            // decoder.
+            if self.codec_type == K_CM_VIDEO_CODEC_TYPE_VP9 && self.extradata.is_none() {
+                return Err(Error::unsupported(format!(
+                    "{context}: OSStatus {} (no VP9 configuration record: \
+                     the stream did not start on a key frame with a describable layout)",
+                    sys::describe_os_status(status)
+                )));
             }
-            return Err(vt_error(&call, status));
+            return Err(vt_session_error(&context, status));
         }
 
         self.session = session;
@@ -1951,7 +2022,7 @@ impl BlobDecoder {
                 self.teardown_session();
             }
             self.pull_frames();
-            return Err(vt_error("VTDecompressionSessionDecodeFrame", status));
+            return Err(vt_decode_error("VTDecompressionSessionDecodeFrame", status));
         }
         self.resync = false;
         self.pull_frames_as(picture_kind(self.framer, unit), pts);
@@ -1971,7 +2042,9 @@ impl BlobDecoder {
         let data_copy = unsafe {
             let p = libc_malloc(frame_bytes.len());
             if p.is_null() {
-                return Err(Error::other("malloc for CMBlockBuffer data failed"));
+                return Err(Error::resource_exhausted(
+                    "malloc for CMBlockBuffer data failed",
+                ));
             }
             std::ptr::copy_nonoverlapping(frame_bytes.as_ptr(), p as *mut u8, frame_bytes.len());
             p
@@ -2108,12 +2181,12 @@ impl BlobDecoder {
                     let h = vp9_key_frame_header(unit)?;
                     CodedConfig {
                         size: (h.frame_width as usize, h.frame_height as usize),
-                        atom: Some(("vpcC", build_vpcc_record(&h))),
+                        atom: vp9_config_record_for(unit).map(|r| ("vpcC", r)),
                         layout: chroma_layout(h.subsampling_x, h.subsampling_y, h.bit_depth),
                         color: ColorSignal::from_code_points(
                             2,
                             2,
-                            vp9_matrix(h.color_space),
+                            vp9_matrix_coefficients(h.color_space),
                             h.color_range,
                         ),
                     }
@@ -2240,9 +2313,9 @@ impl BlobDecoder {
                     self.output_queue.extend(due);
                 }
                 None => {
-                    g.error = Some(format!(
+                    g.error = Some(Error::unsupported(format!(
                         "VideoToolbox delivered {native:?} frames but the stream is labelled {target:?}"
-                    ));
+                    )));
                 }
             }
         }
@@ -2252,21 +2325,7 @@ impl BlobDecoder {
     /// typed error. Taken (cleared) so one bad frame does not latch the
     /// session.
     fn take_error(&self) -> Option<Error> {
-        self.state
-            .lock()
-            .ok()
-            .and_then(|mut g| g.error.take())
-            .map(|e| {
-                if e.contains("kVTVideoDecoderUnsupportedDataFormatErr")
-                    || e.contains("kVTParameterErr")
-                    || e.contains("kVTPixelTransferNotSupportedErr")
-                    || e.contains("kVTAllocationFailedErr")
-                {
-                    Error::unsupported(e)
-                } else {
-                    Error::other(e)
-                }
-            })
+        self.state.lock().ok().and_then(|mut g| g.error.take())
     }
 }
 
@@ -2390,6 +2449,11 @@ impl Decoder for BlobDecoder {
                         && !sh.is_empty()
                     {
                         self.extradata = Some(("av1C", build_av1c_config_record(sh)));
+                    }
+                }
+                FrameSplit::Whole if self.codec_type == K_CM_VIDEO_CODEC_TYPE_VP9 => {
+                    if let Some(record) = vp9_config_record_for(&packet.data) {
+                        self.extradata = Some(("vpcC", record));
                     }
                 }
                 _ => {}
@@ -3015,7 +3079,7 @@ pub const K_CM_VIDEO_CODEC_TYPE_MPEG2_VIDEO: u32 = 0x6D703276;
 /// CoreMedia headers; hardware decode lands on M1+ Apple Silicon, with
 /// software fallback on Intel Macs that lack the dedicated VP9 IP.
 /// Decode-only (VideoToolbox exposes no VP9 compression session).
-pub const K_CM_VIDEO_CODEC_TYPE_VP9: u32 = 0x76703039;
+pub const K_CM_VIDEO_CODEC_TYPE_VP9: u32 = sys::K_CM_VIDEO_CODEC_TYPE_VP9;
 /// kCMVideoCodecType_MPEG4Video = 'mp4v' (0x6D703476). Documented in
 /// Apple's CoreMedia headers; this is MPEG-4 Part 2 (Visual / ASP / SP),
 /// distinct from MPEG-4 Part 10 (H.264 — `'avc1'`). Decode-only here:
@@ -3035,7 +3099,7 @@ pub const K_CM_VIDEO_CODEC_TYPE_MPEG4_VIDEO: u32 = 0x6D703476;
 /// factory is a future-round item (VT exposes a `'av01'` *compression*
 /// session on macOS 14+ for hosts with the M3+ hardware encoder, but
 /// the encode path needs its own callback/pixel-buffer wiring).
-pub const K_CM_VIDEO_CODEC_TYPE_AV1: u32 = 0x61763031;
+pub const K_CM_VIDEO_CODEC_TYPE_AV1: u32 = sys::K_CM_VIDEO_CODEC_TYPE_AV1;
 /// kCMVideoCodecType_VVC = 'vvc1' (0x76_76_63_31). Per Apple's
 /// CoreMedia headers and ISO/IEC 14496-15 §11.x (the VVC sample-entry
 /// fourcc for in-band parameter sets). VideoToolbox first exposes a VVC
@@ -3126,11 +3190,15 @@ pub fn make_mpeg2_decoder(params: &CodecParameters) -> Result<Box<dyn Decoder>> 
 ///
 /// Decode-only: VideoToolbox exposes a VP9 *decoder*
 /// (`kCMVideoCodecType_VP9` = `'vp09'`) but no VP9 compression session,
-/// so there is no matching `make_vp9_encoder`. Hardware decode is wired
-/// on M1+ Apple Silicon; older Intel Macs that lack the dedicated VP9 IP
-/// either fall back to a software path inside VT or return a non-zero
-/// `OSStatus` at session creation (in which case the registry retries the
-/// next-priority impl, typically the pure-Rust VP9 decoder).
+/// so there is no matching `make_vp9_encoder`. VideoToolbox offers its VP9
+/// decoder only to processes that asked for it; the session path makes
+/// that request first ([`crate::sys::ensure_supplemental_decoder`]).
+/// Hosts without a VP9 decoder return a non-zero `OSStatus` at session
+/// creation (in which case the registry retries the next-priority impl,
+/// typically the pure-Rust VP9 decoder).
+///
+/// The session is created from a `vpcC` configuration record built from
+/// the first key frame's header ([`build_vp9_config_record`]).
 ///
 /// Framing: VP9 has no Annex-B / picture-start-code mechanism — frames are
 /// container-framed (IVF / Matroska / MP4), so each demuxed `Packet` is
@@ -3598,31 +3666,6 @@ mod tests {
 
     // ── AV1 codec-type identifier ────────────────────────────────────────────
 
-    /// `kCMVideoCodecType_AV1` must match the four-character code `'av01'`
-    /// (the same fourcc carried in the AV1 ISOBMFF `av01` sample entry).
-    /// The constant is `0x61763031` = `b'a' b'v' b'0' b'1'`.
-    /// The records of a 4:2:0 8-bit and of a full-range 4:4:4 10-bit
-    /// stream, field by field per the VP9 ISOBMFF binding.
-    #[test]
-    fn vpcc_record_layout() {
-        let mut h = super::Vp9UncompressedHeader::default();
-        (h.bit_depth, h.color_space) = (8, 2);
-        (h.subsampling_x, h.subsampling_y) = (true, true);
-        (h.frame_width, h.frame_height) = (1920, 1080);
-        assert_eq!(
-            super::build_vpcc_record(&h),
-            [1, 0, 0, 0, 0, 40, 0x80, 2, 2, 1, 0, 0]
-        );
-        (h.profile, h.bit_depth, h.color_space) = (3, 10, 5);
-        (h.subsampling_x, h.subsampling_y) = (false, false);
-        h.color_range = true;
-        (h.frame_width, h.frame_height) = (3840, 2160);
-        assert_eq!(
-            super::build_vpcc_record(&h),
-            [1, 0, 0, 0, 3, 50, 0xA7, 2, 2, 9, 0, 0]
-        );
-    }
-
     #[test]
     fn picture_kinds_of_mpeg_units() {
         use super::{FrameSplit, PictureKind as K, is_mpeg4_intra, picture_kind};
@@ -3644,16 +3687,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn vp9_level_honours_size_and_side() {
-        assert_eq!(super::vp9_level(256, 144), 10);
-        assert_eq!(super::vp9_level(1280, 720), 31);
-        assert_eq!(super::vp9_level(3840, 2160), 50);
-        // Small area, long side.
-        assert_eq!(super::vp9_level(4096, 16), 40);
-        assert_eq!(super::vp9_level(16_384, 8_704), 62);
-    }
-
+    /// `kCMVideoCodecType_AV1` must match the four-character code `'av01'`
+    /// (the same fourcc carried in the AV1 ISOBMFF `av01` sample entry).
+    /// The constant is `0x61763031` = `b'a' b'v' b'0' b'1'`.
     #[test]
     fn av1_codec_type_is_av01_fourcc() {
         let expected = u32::from_be_bytes(*b"av01");
@@ -4225,5 +4261,143 @@ mod tests {
         let expected = u32::from_be_bytes(*b"vvc1");
         assert_eq!(super::K_CM_VIDEO_CODEC_TYPE_VVC, expected);
         assert_eq!(super::K_CM_VIDEO_CODEC_TYPE_VVC, 0x7676_6331);
+    }
+
+    // ── VP9 configuration record ─────────────────────────────────────────
+
+    fn vp9_fields() -> super::Vp9ConfigFields {
+        super::Vp9ConfigFields {
+            profile: 0,
+            bit_depth: 8,
+            color_space: 0,
+            full_range: false,
+            subsampling_x: true,
+            subsampling_y: true,
+            width: 64,
+            height: 64,
+        }
+    }
+
+    /// Records equal, byte for byte, the `vpcC` box bodies a black-box
+    /// muxer wrote for streams with the same header facts (8-bit 4:2:0;
+    /// profile-1 4:4:4; profile-2 10-bit; BT.709 full range; profile-3
+    /// 12-bit 4:2:2 BT.601; profile-3 10-bit sRGB).
+    #[test]
+    fn vp9_config_record_matches_observed_boxes() {
+        use super::build_vp9_config_record as build;
+        let base = vp9_fields();
+        assert_eq!(
+            build(&base).unwrap(),
+            [1, 0, 0, 0, 0x00, 0x0a, 0x82, 2, 2, 2, 0, 0]
+        );
+        let p1 = super::Vp9ConfigFields {
+            profile: 1,
+            subsampling_x: false,
+            subsampling_y: false,
+            ..base
+        };
+        assert_eq!(
+            build(&p1).unwrap(),
+            [1, 0, 0, 0, 0x01, 0x0a, 0x86, 2, 2, 2, 0, 0]
+        );
+        let p2 = super::Vp9ConfigFields {
+            profile: 2,
+            bit_depth: 10,
+            ..base
+        };
+        assert_eq!(
+            build(&p2).unwrap(),
+            [1, 0, 0, 0, 0x02, 0x0a, 0xa2, 2, 2, 2, 0, 0]
+        );
+        let bt709_full = super::Vp9ConfigFields {
+            color_space: 2,
+            full_range: true,
+            ..base
+        };
+        assert_eq!(
+            build(&bt709_full).unwrap(),
+            [1, 0, 0, 0, 0x00, 0x0a, 0x83, 2, 2, 1, 0, 0]
+        );
+        let p3_422 = super::Vp9ConfigFields {
+            profile: 3,
+            bit_depth: 12,
+            color_space: 1,
+            subsampling_y: false,
+            ..base
+        };
+        assert_eq!(
+            build(&p3_422).unwrap(),
+            [1, 0, 0, 0, 0x03, 0x0a, 0xc4, 2, 2, 5, 0, 0]
+        );
+        let rgb = super::Vp9ConfigFields {
+            profile: 3,
+            bit_depth: 10,
+            color_space: 7,
+            full_range: true,
+            subsampling_x: false,
+            subsampling_y: false,
+            ..base
+        };
+        assert_eq!(
+            build(&rgb).unwrap(),
+            [1, 0, 0, 0, 0x03, 0x0a, 0xa7, 2, 2, 0, 0, 0]
+        );
+    }
+
+    /// Matrix codes for the remaining colour spaces, and no record for
+    /// 4:4:0 (no `chromaSubsampling` code).
+    #[test]
+    fn vp9_config_record_matrix_codes_and_440() {
+        use super::build_vp9_config_record as build;
+        for (color_space, matrix) in [(0, 2), (1, 5), (2, 1), (3, 6), (4, 7), (5, 9), (6, 2)] {
+            let f = super::Vp9ConfigFields {
+                color_space,
+                ..vp9_fields()
+            };
+            assert_eq!(build(&f).unwrap()[9], matrix, "color_space {color_space}");
+        }
+        let f440 = super::Vp9ConfigFields {
+            subsampling_x: false,
+            subsampling_y: true,
+            ..vp9_fields()
+        };
+        assert!(build(&f440).is_none());
+    }
+
+    /// Level from the picture limits of the VP9 levels table.
+    #[test]
+    fn vp9_level_from_picture_limits() {
+        use super::vp9_level_for_picture as level;
+        assert_eq!(level(64, 64), 10);
+        assert_eq!(level(256, 144), 10);
+        assert_eq!(level(384, 192), 11);
+        assert_eq!(level(640, 384), 21);
+        assert_eq!(level(1280, 720), 31);
+        assert_eq!(level(1920, 1080), 40);
+        assert_eq!(level(3840, 2160), 50);
+        assert_eq!(level(7680, 4320), 60);
+        // Narrow pictures are bounded by the side limit, not the area.
+        assert_eq!(level(600, 16), 11);
+        assert_eq!(level(40_000, 16), 62);
+    }
+
+    /// The record is sniffed from a key frame and from nothing else.
+    #[test]
+    fn vp9_config_record_only_from_key_frames() {
+        let ivf = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/vp9_64x64_2f.ivf"
+        ))
+        .unwrap();
+        // IVF: 32-byte file header, then 12-byte frame headers.
+        let first_len = u32::from_le_bytes(ivf[32..36].try_into().unwrap()) as usize;
+        let key = &ivf[44..44 + first_len];
+        let inter = &ivf[44 + first_len + 12..];
+        assert_eq!(
+            super::vp9_config_record_for(key).unwrap(),
+            [1, 0, 0, 0, 0x00, 0x0a, 0x82, 2, 2, 2, 0, 0]
+        );
+        assert!(super::vp9_config_record_for(inter).is_none());
+        assert!(super::vp9_config_record_for(&[]).is_none());
     }
 }
