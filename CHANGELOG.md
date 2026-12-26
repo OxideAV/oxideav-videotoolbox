@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.10](https://github.com/OxideAV/oxideav-videotoolbox/compare/v0.0.9...v0.0.10) - 2026-12-26
+
+### Fixed
+
+- fixup for #9: say what is parser-free and what is not
+- fixup for #9: bound the extradata set list, keep parser records out of the API
+- fixup for #9: rustfmt
+- fixup for #9: README and CHANGELOG for the rework
+- fixup for #9: read every stream with oxideav-bitstream 0.0.6
+
+### Other
+
+- Merge master (v0.0.9) into bridge-fixes
+- Merge master into bridge-fixes
+- Merge master (v0.0.8) into bridge-fixes
+- leave interlaced streams the chip refuses to the exact decoder
+- list the earlier fixes of this branch
+- pictures that differ from the pure-Rust decoders
+- H.264 / HEVC: refuse out-of-range parameter set fields
+- Let callbacks finish before invalidating a session
+- refuse layouts they would misread, keep full range
+- label packets with their own timestamps
+- set boolean properties as CFBoolean
+- hand both field pictures of a frame over together
+- MPEG-4 Part 2: a refused stream is unsupported, not an error
+- MPEG-4 Part 2: use the container's headers
+- HEVC / VVC: apply an end of sequence to the picture after it
+- display order, length-prefixed samples, container record
+- hand both fields of a frame over together
+- keep the display order after MMCO 5
+- parameter sets by id, random access, layers, VUI colour, RASL, MPEG picture kinds
+- session replacement, colour signal, B-picture order
+- copy planes in one pass
+- Blob codecs: display order for MPEG-2 B-pictures, and replacement of lost sessions
+- H.264 / HEVC: replace lost sessions, keep every parameter set, skip undecodable pictures
+- report the stream's colour signal and decode full-range streams as coded
+- VP9 / AV1: pass readable configuration records, label 10-bit streams
+
 ### Added
 
 - `options["interlaced"] = "hardware"`: H.264 streams that allow field coding get a session that requires the video chip, and `Unsupported` when there is none (VideoToolbox's own software gives inexact pictures for them). The default, `any`, leaves the choice to VideoToolbox as before
