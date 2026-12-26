@@ -112,10 +112,48 @@ Users who want to force the pure-Rust path globally can pass `--no-hwaccel` to t
 | ProRes       | hardware          | hardware          | wired (≈ 52 dB PSNR_Y)  |
 | JPEG (MJPEG) | hardware (4:2:0 + grey scans; others fall back) | hardware | wired (58–73 dB vs the pure-Rust decode) |
 | MPEG-2       | hardware          | — (no VT encoder) | wired (≈ 61 dB PSNR_Y, decode-only) |
-| VP9          | hardware (M1+)    | — (no VT encoder) | wired (decode-only)     |
+| VP9          | hardware, after the supplemental-decoder request (macOS 11+) | — (no VT encoder) | wired (decode-only, `vpcC` extension atom; bit-exact on the vendored streams) |
 | MPEG-4 Pt 2  | hardware          | — (no VT encoder) | wired (decode-only, VOL→ESDS extension atoms, ≈ 72 dB PSNR_Y) |
 | AV1          | hardware (M3+) / VT-internal SW elsewhere | hardware (M3+) | decode wired (av1C extension-atom); encode roadmap |
 | VVC (H.266)  | hardware (M3+, macOS 26+) / VT-internal SW elsewhere | — (no VT VVC compression session yet) | decode wired (Annex-B splitter + vvcC extension-atom) |
+
+## Supplemental decoders (VP9, AV1)
+
+VideoToolbox keeps some decoders out of a process until it asks for
+them. `VideoToolbox/VTUtilities.h` declares the request:
+
+```c
+void VTRegisterSupplementalVideoDecoderIfAvailable( CMVideoCodecType codecType )
+    API_AVAILABLE(macos(11.0), ios(26.2), tvos(26.2), visionos(26.2)) API_UNAVAILABLE(watchos);
+```
+
+> This call will register a video decoder for the provided
+> CMVideoCodecType if such a decoder is present on the system but not
+> registered by default.
+
+The bridge makes that request for `'vp09'` and `'av01'`:
+
+* **lazily, once per process and codec type** — before the first
+  decoder session for that type is created and before
+  `hardware_decode_supported` probes it, never at library load or in
+  `register()`;
+* **optionally** — the symbol is looked up at run time; on systems
+  that do not export it (macOS before 11.0, iOS-family systems before
+  26.2) nothing is called and nothing fails, sessions are created as
+  before;
+* for no other codec type.
+
+`oxideav_videotoolbox::hardware_decode_supported(codec_type)` wraps
+`VTIsHardwareDecodeSupported` (`VTDecompressionSession.h`) behind the
+same request, so a capability probe and a session see the same
+decoders.
+
+Measured on an Apple M5 Max, macOS 26.6: VP9 reports *not supported*
+before the request and *supported* after it, and session creation goes
+from `kVTCouldNotFindVideoDecoderErr` to a working (also
+hardware-required) session — 1080p at about 450–500 frames/s through
+the bridge. AV1 is already offered without the request on that
+machine; the request changes nothing there.
 
 ## Encoder knobs
 
@@ -205,7 +243,7 @@ A shape change re-creates the session where VideoToolbox needs it:
 | JPEG | SOF of each image | size; `YuvJ420P` ⇄ `Gray8` when undeclared |
 | MPEG-2 | sequence header (+ sequence extension) | size |
 | AV1 | new sequence header OBU (`av1C` rebuilt) | size |
-| VP9 | key-frame uncompressed header | size (not measurable on hosts without a VP9 decoder) |
+| VP9 | key-frame uncompressed header (`vpcC` rebuilt) | size |
 | MPEG-4 Part 2 / VVC | new VOL / parameter sets (`esds` / `vvcC` rebuilt) | record only — the session keeps the container size |
 | ProRes | — | none |
 
@@ -270,7 +308,10 @@ out-of-band, the bridge harvests the leading non-VCL configuration
 prefix from the first packet and supplies it through
 `kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms`: an
 ISO/IEC 14496-1 ESDS blob keyed `"esds"` for MPEG-4 Part 2, an
-`av1C` record for AV1, and a `vvcC` record for VVC. The public `blob`
+`av1C` record for AV1, a `vvcC` record for VVC, and a `vpcC` record
+for VP9 (profile, bit depth, sampling, range and matrix from the key
+frame's header; level from the picture size). A VP9 stream entered on
+an inter frame has no record and reports `Error::Unsupported`. The public `blob`
 module exposes the NAL / OBU walkers and config-record builders these
 paths use.
 
