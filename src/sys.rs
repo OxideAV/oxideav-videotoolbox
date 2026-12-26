@@ -1090,8 +1090,37 @@ pub const K_VT_VIDEO_DECODER_UNSUPPORTED_DATA_FORMAT_ERR: OSStatus = -12910;
 pub const K_VT_VIDEO_DECODER_NOT_AVAILABLE_NOW_ERR: OSStatus = -12913;
 pub const K_VT_VIDEO_ENCODER_NOT_AVAILABLE_NOW_ERR: OSStatus = -12915;
 pub const K_VT_FORMAT_DESCRIPTION_CHANGE_NOT_SUPPORTED_ERR: OSStatus = -12916;
+pub const K_VT_INVALID_SESSION_ERR: OSStatus = -12903;
+pub const K_VT_ALLOCATION_FAILED_ERR: OSStatus = -12904;
+pub const K_VT_COULD_NOT_CREATE_INSTANCE_ERR: OSStatus = -12907;
+pub const K_VT_VIDEO_DECODER_MALFUNCTION_ERR: OSStatus = -12911;
+pub const K_VT_VIDEO_DECODER_AUTHORIZATION_ERR: OSStatus = -12210;
+pub const K_VT_VIDEO_DECODER_REMOVED_ERR: OSStatus = -17690;
+pub const K_VT_SESSION_MALFUNCTION_ERR: OSStatus = -17691;
+pub const K_VT_VIDEO_DECODER_REFERENCE_MISSING_ERR: OSStatus = -17694;
+pub const K_VT_VIDEO_DECODER_CALLBACK_MESSAGING_ERR: OSStatus = -17695;
+pub const K_VT_VIDEO_DECODER_UNKNOWN_ERR: OSStatus = -17696;
 pub const K_VT_VIDEO_DECODER_NEEDS_ROSETTA_ERR: OSStatus = -17692;
 pub const K_VT_VIDEO_ENCODER_NEEDS_ROSETTA_ERR: OSStatus = -17693;
+
+// CoreMedia statuses a format description is refused with
+// (`CMFormatDescription.h`, `CMFormatDescriptionBridge.h`) and the
+// allocation failures of the buffer types the decoders build
+// (`CMBlockBuffer.h`, `CMSampleBuffer.h`).
+pub const K_CM_BLOCK_BUFFER_STRUCTURE_ALLOCATION_FAILED_ERR: OSStatus = -12700;
+pub const K_CM_BLOCK_BUFFER_BLOCK_ALLOCATION_FAILED_ERR: OSStatus = -12701;
+pub const K_CM_FORMAT_DESCRIPTION_ERROR_INVALID_PARAMETER: OSStatus = -12710;
+pub const K_CM_FORMAT_DESCRIPTION_ERROR_ALLOCATION_FAILED: OSStatus = -12711;
+pub const K_CM_FORMAT_DESCRIPTION_BRIDGE_ERROR_INVALID_PARAMETER: OSStatus = -12712;
+pub const K_CM_FORMAT_DESCRIPTION_BRIDGE_ERROR_ALLOCATION_FAILED: OSStatus = -12713;
+pub const K_CM_FORMAT_DESCRIPTION_BRIDGE_ERROR_INVALID_SERIALIZED_SAMPLE_DESCRIPTION: OSStatus =
+    -12714;
+pub const K_CM_FORMAT_DESCRIPTION_BRIDGE_ERROR_INVALID_FORMAT_DESCRIPTION: OSStatus = -12715;
+pub const K_CM_FORMAT_DESCRIPTION_BRIDGE_ERROR_INCOMPATIBLE_FORMAT_DESCRIPTION: OSStatus = -12716;
+pub const K_CM_FORMAT_DESCRIPTION_BRIDGE_ERROR_UNSUPPORTED_SAMPLE_DESCRIPTION_FLAVOR: OSStatus =
+    -12717;
+pub const K_CM_FORMAT_DESCRIPTION_BRIDGE_ERROR_INVALID_SLICE: OSStatus = -12719;
+pub const K_CM_SAMPLE_BUFFER_ERROR_ALLOCATION_FAILED: OSStatus = -12730;
 
 /// Translate a non-zero `OSStatus` / `CVReturn` from the frameworks this
 /// crate binds into the symbolic constant name its public header
@@ -1159,6 +1188,13 @@ pub fn os_status_name(status: OSStatus) -> Option<&'static str> {
         // CoreMedia/CMFormatDescription.h
         -12710 => "kCMFormatDescriptionError_InvalidParameter",
         -12711 => "kCMFormatDescriptionError_AllocationFailed",
+        -12712 => "kCMFormatDescriptionBridgeError_InvalidParameter",
+        -12713 => "kCMFormatDescriptionBridgeError_AllocationFailed",
+        -12714 => "kCMFormatDescriptionBridgeError_InvalidSerializedSampleDescription",
+        -12715 => "kCMFormatDescriptionBridgeError_InvalidFormatDescription",
+        -12716 => "kCMFormatDescriptionBridgeError_IncompatibleFormatDescription",
+        -12717 => "kCMFormatDescriptionBridgeError_UnsupportedSampleDescriptionFlavor",
+        -12719 => "kCMFormatDescriptionBridgeError_InvalidSlice",
         -12718 => "kCMFormatDescriptionError_ValueNotAvailable",
         // CoreMedia/CMSampleBuffer.h
         -12730 => "kCMSampleBufferError_AllocationFailed",

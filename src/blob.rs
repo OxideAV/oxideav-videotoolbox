@@ -37,9 +37,10 @@ use oxideav_core::{
 };
 
 use crate::encoder::{
-    HardwareMode, build_hw_spec_dict, frame_duration_us, i420_to_nv12_pixel_buffer,
-    parse_constant_bit_rate, parse_data_rate_limits, parse_hardware_mode, parse_keyframe_interval,
-    parse_keyframe_interval_duration, resolve_expected_frame_rate, vt_error,
+    HardwareMode, build_hw_spec_dict, cm_format_error, frame_duration_us,
+    i420_to_nv12_pixel_buffer, parse_constant_bit_rate, parse_data_rate_limits,
+    parse_hardware_mode, parse_keyframe_interval, parse_keyframe_interval_duration,
+    resolve_expected_frame_rate, vt_decode_error, vt_error, vt_session_error,
 };
 use crate::pixbuf;
 use crate::shape::{Shape, ShapeTracker};
@@ -64,7 +65,8 @@ struct DecCallbackState {
     /// back and the buffer's `(width, height)` (see
     /// `pixbuf::pixel_buffer_to_frame`).
     frames: VecDeque<(VideoFrame, PixelFormat, (u32, u32))>,
-    error: Option<String>,
+    /// Typed at the point of failure.
+    error: Option<Error>,
 }
 
 impl DecCallbackState {
@@ -93,10 +95,7 @@ unsafe extern "C" fn dec_callback(
     };
 
     if status != K_OS_STATUS_NO_ERROR {
-        guard.error = Some(format!(
-            "VT blob-decode callback: OSStatus {}",
-            sys::describe_os_status(status)
-        ));
+        guard.error = Some(vt_decode_error("VT blob-decode callback", status));
         return;
     }
     if image_buffer.is_null() {
@@ -106,17 +105,14 @@ unsafe extern "C" fn dec_callback(
     let vt = match sys::vtable() {
         Ok(v) => v,
         Err(e) => {
-            guard.error = Some(format!("vtable in blob callback: {e}"));
+            guard.error = Some(Error::unsupported(format!("vtable in blob callback: {e}")));
             return;
         }
     };
 
     let ret = unsafe { (vt.cv_pb_lock)(image_buffer, K_CV_PIXEL_BUFFER_LOCK_FLAGS_READ_ONLY) };
     if ret != 0 {
-        guard.error = Some(format!(
-            "CVPixelBufferLockBaseAddress: {}",
-            sys::describe_os_status(ret)
-        ));
+        guard.error = Some(vt_decode_error("CVPixelBufferLockBaseAddress", ret));
         return;
     }
 
@@ -137,7 +133,7 @@ unsafe extern "C" fn dec_callback(
                 .then_some(presentation_time_stamp.value);
             guard.frames.push_back((f, label, dims));
         }
-        Err(e) => guard.error = Some(e),
+        Err(e) => guard.error = Some(Error::unsupported(e)),
     }
 }
 
@@ -1753,7 +1749,7 @@ impl BlobDecoder {
             }
         }
         if st != K_OS_STATUS_NO_ERROR {
-            return Err(vt_error(
+            return Err(cm_format_error(
                 &format!(
                     "CMVideoFormatDescriptionCreate (codec 0x{:08x})",
                     self.codec_type
@@ -1831,7 +1827,7 @@ impl BlobDecoder {
                     sys::describe_os_status(status)
                 )));
             }
-            return Err(vt_error(&context, status));
+            return Err(vt_session_error(&context, status));
         }
 
         self.session = session;
@@ -1851,7 +1847,9 @@ impl BlobDecoder {
         let data_copy = unsafe {
             let p = libc_malloc(frame_bytes.len());
             if p.is_null() {
-                return Err(Error::other("malloc for CMBlockBuffer data failed"));
+                return Err(Error::resource_exhausted(
+                    "malloc for CMBlockBuffer data failed",
+                ));
             }
             std::ptr::copy_nonoverlapping(frame_bytes.as_ptr(), p as *mut u8, frame_bytes.len());
             p
@@ -1914,7 +1912,10 @@ impl BlobDecoder {
         };
         unsafe { (vt.cf_release)(sample_buf) };
         if dec_status != K_OS_STATUS_NO_ERROR {
-            return Err(vt_error("VTDecompressionSessionDecodeFrame", dec_status));
+            return Err(vt_decode_error(
+                "VTDecompressionSessionDecodeFrame",
+                dec_status,
+            ));
         }
         unsafe { (vt.vt_decomp_finish)(self.session) };
         Ok(())
@@ -2026,9 +2027,9 @@ impl BlobDecoder {
                     },
                 )),
                 None => {
-                    g.error = Some(format!(
+                    g.error = Some(Error::unsupported(format!(
                         "VideoToolbox delivered {native:?} frames but the stream is labelled {target:?}"
-                    ));
+                    )));
                 }
             }
         }
@@ -2038,21 +2039,7 @@ impl BlobDecoder {
     /// typed error. Taken (cleared) so one bad frame does not latch the
     /// session.
     fn take_error(&self) -> Option<Error> {
-        self.state
-            .lock()
-            .ok()
-            .and_then(|mut g| g.error.take())
-            .map(|e| {
-                if e.contains("kVTVideoDecoderUnsupportedDataFormatErr")
-                    || e.contains("kVTParameterErr")
-                    || e.contains("kVTPixelTransferNotSupportedErr")
-                    || e.contains("kVTAllocationFailedErr")
-                {
-                    Error::unsupported(e)
-                } else {
-                    Error::other(e)
-                }
-            })
+        self.state.lock().ok().and_then(|mut g| g.error.take())
     }
 }
 

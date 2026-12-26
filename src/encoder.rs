@@ -202,8 +202,12 @@ pub(crate) unsafe fn build_hw_spec_dict(
 ///     keys off this: hardware "can't" is not hardware "broke".
 ///   * **Invalid** — caller/data-shaped failures (`kVTParameterErr`,
 ///     `kVTVideoDecoderBadDataErr`).
-///   * **Other** — everything else (malfunctions, allocation failures,
-///     invalidated sessions, unknown codes).
+///   * **ResourceExhausted** — allocation failures (`kVTAllocationFailedErr`
+///     and the CoreMedia buffer / description allocation statuses).
+///   * **Other** — everything else (malfunctions, invalidated sessions,
+///     unknown codes). Decoder paths do not use this function directly
+///     for stream-driven failures: see [`cm_format_error`],
+///     [`vt_session_error`] and [`vt_decode_error`].
 pub(crate) fn vt_error(context: &str, status: sys::OSStatus) -> Error {
     let msg = format!("{context}: OSStatus {}", sys::describe_os_status(status));
     match status {
@@ -218,7 +222,89 @@ pub(crate) fn vt_error(context: &str, status: sys::OSStatus) -> Error {
         | sys::K_VT_VIDEO_DECODER_NEEDS_ROSETTA_ERR
         | sys::K_VT_VIDEO_ENCODER_NEEDS_ROSETTA_ERR => Error::unsupported(msg),
         sys::K_VT_PARAMETER_ERR | sys::K_VT_VIDEO_DECODER_BAD_DATA_ERR => Error::invalid(msg),
+        sys::K_VT_ALLOCATION_FAILED_ERR
+        | sys::K_CM_BLOCK_BUFFER_STRUCTURE_ALLOCATION_FAILED_ERR
+        | sys::K_CM_BLOCK_BUFFER_BLOCK_ALLOCATION_FAILED_ERR
+        | sys::K_CM_FORMAT_DESCRIPTION_ERROR_ALLOCATION_FAILED
+        | sys::K_CM_FORMAT_DESCRIPTION_BRIDGE_ERROR_ALLOCATION_FAILED
+        | sys::K_CM_SAMPLE_BUFFER_ERROR_ALLOCATION_FAILED => Error::resource_exhausted(msg),
         _ => Error::other(msg),
+    }
+}
+
+/// Typed error for a refused format description
+/// (`CMVideoFormatDescriptionCreate*`). The description is built from
+/// stream bytes, so a refusal is never an untyped failure:
+///
+///   * **InvalidData** — the statuses the headers describe as a bad
+///     description (`kCMFormatDescriptionError_InvalidParameter`,
+///     `kCMFormatDescriptionBridgeError_InvalidParameter` /
+///     `_InvalidSerializedSampleDescription` / `_InvalidFormatDescription`
+///     / `_InvalidSlice`).
+///   * **ResourceExhausted** — the allocation failures.
+///   * **Unsupported** — everything else, including the two
+///     "incompatible / unsupported flavor" statuses and unknown codes:
+///     this system cannot describe the stream, another decoder may.
+pub(crate) fn cm_format_error(context: &str, status: sys::OSStatus) -> Error {
+    let msg = format!("{context}: OSStatus {}", sys::describe_os_status(status));
+    match status {
+        sys::K_CM_FORMAT_DESCRIPTION_ERROR_INVALID_PARAMETER
+        | sys::K_CM_FORMAT_DESCRIPTION_BRIDGE_ERROR_INVALID_PARAMETER
+        | sys::K_CM_FORMAT_DESCRIPTION_BRIDGE_ERROR_INVALID_SERIALIZED_SAMPLE_DESCRIPTION
+        | sys::K_CM_FORMAT_DESCRIPTION_BRIDGE_ERROR_INVALID_FORMAT_DESCRIPTION
+        | sys::K_CM_FORMAT_DESCRIPTION_BRIDGE_ERROR_INVALID_SLICE => Error::invalid(msg),
+        sys::K_CM_FORMAT_DESCRIPTION_ERROR_ALLOCATION_FAILED
+        | sys::K_CM_FORMAT_DESCRIPTION_BRIDGE_ERROR_ALLOCATION_FAILED => {
+            Error::resource_exhausted(msg)
+        }
+        _ => Error::unsupported(msg),
+    }
+}
+
+/// Typed error for a refused decoder session
+/// (`VTDecompressionSessionCreate`). The format description was
+/// accepted, so whatever the status, the meaning is "this decoder will
+/// not take the stream" — `Unsupported`, which lets a caller move on to
+/// another implementation. Only the statuses [`vt_error`] attributes to
+/// the data stay `InvalidData`.
+pub(crate) fn vt_session_error(context: &str, status: sys::OSStatus) -> Error {
+    match vt_error(context, status) {
+        e @ (Error::InvalidData(_) | Error::Unsupported(_)) => e,
+        other => Error::unsupported(other.to_string()),
+    }
+}
+
+/// Typed error for a failed decode (`VTDecompressionSessionDecodeFrame`
+/// or a non-zero status delivered to the output callback):
+///
+///   * **InvalidData** — `kVTVideoDecoderBadDataErr`,
+///     `kVTVideoDecoderReferenceMissingErr`.
+///   * **ResourceExhausted** — CoreMedia buffer allocation failures.
+///   * **Unsupported** — the [`vt_error`] "not on this host" family,
+///     plus the statuses that say the decoder (not the data) gave up:
+///     `kVTParameterErr`, `kVTAllocationFailedErr`, `kVTInvalidSessionErr`,
+///     `kVTCouldNotCreateInstanceErr`, `kVTVideoDecoderMalfunctionErr`,
+///     `kVTVideoDecoderAuthorizationErr`, `kVTVideoDecoderRemovedErr`,
+///     `kVTSessionMalfunctionErr`, `kVTVideoDecoderCallbackMessagingErr`,
+///     `kVTVideoDecoderUnknownErr`.
+///   * **Other** — codes no header of the bound frameworks names.
+pub(crate) fn vt_decode_error(context: &str, status: sys::OSStatus) -> Error {
+    let msg = format!("{context}: OSStatus {}", sys::describe_os_status(status));
+    match status {
+        sys::K_VT_VIDEO_DECODER_BAD_DATA_ERR | sys::K_VT_VIDEO_DECODER_REFERENCE_MISSING_ERR => {
+            Error::invalid(msg)
+        }
+        sys::K_VT_PARAMETER_ERR
+        | sys::K_VT_ALLOCATION_FAILED_ERR
+        | sys::K_VT_INVALID_SESSION_ERR
+        | sys::K_VT_COULD_NOT_CREATE_INSTANCE_ERR
+        | sys::K_VT_VIDEO_DECODER_MALFUNCTION_ERR
+        | sys::K_VT_VIDEO_DECODER_AUTHORIZATION_ERR
+        | sys::K_VT_VIDEO_DECODER_REMOVED_ERR
+        | sys::K_VT_SESSION_MALFUNCTION_ERR
+        | sys::K_VT_VIDEO_DECODER_CALLBACK_MESSAGING_ERR
+        | sys::K_VT_VIDEO_DECODER_UNKNOWN_ERR => Error::unsupported(msg),
+        _ => vt_error(context, status),
     }
 }
 
@@ -1550,6 +1636,98 @@ mod tests {
             Error::Other(msg) => assert!(msg.contains("-424242"), "{msg}"),
             other => panic!("expected Other, got {other:?}"),
         }
+    }
+
+    /// Allocation failures are `ResourceExhausted` wherever they surface.
+    #[test]
+    fn allocation_statuses_are_resource_exhausted() {
+        use super::{cm_format_error, vt_error};
+        use oxideav_core::Error;
+        for status in [-12904, -12700, -12701, -12711, -12713, -12730] {
+            assert!(
+                matches!(vt_error("ctx", status), Error::ResourceExhausted(_)),
+                "status {status}"
+            );
+        }
+        for status in [-12711, -12713] {
+            assert!(
+                matches!(cm_format_error("ctx", status), Error::ResourceExhausted(_)),
+                "status {status}"
+            );
+        }
+    }
+
+    /// A refused format description is `InvalidData` for the statuses
+    /// the headers call a bad description and `Unsupported` otherwise —
+    /// unknown codes included; never `Other`.
+    #[test]
+    fn format_description_refusals_are_typed() {
+        use super::cm_format_error;
+        use oxideav_core::Error;
+        for status in [-12710, -12712, -12714, -12715, -12719] {
+            match cm_format_error("ctx", status) {
+                Error::InvalidData(msg) => {
+                    assert!(msg.contains("kCMFormatDescription"), "{msg}");
+                    assert!(msg.contains(&status.to_string()), "{msg}");
+                }
+                other => panic!("status {status}: expected InvalidData, got {other:?}"),
+            }
+        }
+        for status in [-12716, -12717, -12718, -424242] {
+            assert!(
+                matches!(cm_format_error("ctx", status), Error::Unsupported(_)),
+                "status {status}"
+            );
+        }
+    }
+
+    /// A refused decoder session is `Unsupported` whatever the status
+    /// (so a caller can move to another decoder), except the statuses
+    /// attributed to the data.
+    #[test]
+    fn session_refusals_are_typed() {
+        use super::vt_session_error;
+        use oxideav_core::Error;
+        for status in [-12906, -12911, -12903, -12907, -12904, -8971, -424242] {
+            match vt_session_error("VTDecompressionSessionCreate", status) {
+                Error::Unsupported(msg) => assert!(msg.contains(&status.to_string()), "{msg}"),
+                other => panic!("status {status}: expected Unsupported, got {other:?}"),
+            }
+        }
+        for status in [-12902, -12909] {
+            assert!(
+                matches!(vt_session_error("ctx", status), Error::InvalidData(_)),
+                "status {status}"
+            );
+        }
+    }
+
+    /// Decode-time statuses: bad data and missing references are
+    /// `InvalidData`; the decoder giving up is `Unsupported`.
+    #[test]
+    fn decode_statuses_are_typed() {
+        use super::vt_decode_error;
+        use oxideav_core::Error;
+        for status in [-12909, -17694] {
+            assert!(
+                matches!(vt_decode_error("ctx", status), Error::InvalidData(_)),
+                "status {status}"
+            );
+        }
+        for status in [
+            -12902, -12904, -12903, -12907, -12911, -12210, -17690, -17691, -17695, -17696, -12910,
+            -12905, -12913, -12916, -17692,
+        ] {
+            assert!(
+                matches!(vt_decode_error("ctx", status), Error::Unsupported(_)),
+                "status {status}"
+            );
+        }
+        assert!(matches!(
+            vt_decode_error("ctx", -12701),
+            Error::ResourceExhausted(_)
+        ));
+        assert!(matches!(vt_decode_error("ctx", -424242), Error::Other(_)));
     }
 
     /// `frame_duration_us` derives the per-frame duration (µs) from the
