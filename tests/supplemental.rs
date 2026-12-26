@@ -179,10 +179,14 @@ fn supplemental_decoders_register_probe_and_decode() {
                         "supplemental: {codec}: {}: no decode on this host: {e}",
                         s.name
                     );
-                    assert_ne!(
-                        after,
-                        Some(true),
-                        "{codec}: system reports hardware decode support but {} failed: {e}",
+                    // The capability answer is about the codec, not this
+                    // stream: virtualised hosts report support and still
+                    // have no decoder to hand out. What must hold is that
+                    // the refusal is typed as "not supported here".
+                    assert!(
+                        matches!(e, Error::Unsupported(_)),
+                        "{codec}: {} failed with something other than Unsupported \
+                         (capability query said {after:?}): {e}",
                         s.name
                     );
                 }
