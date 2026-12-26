@@ -97,6 +97,8 @@ The crate's `cargo check` is exercised against all three in CI. Live `cargo test
 
 Hardware factories register with `CodecCapabilities::with_priority(10)` — **lower numbers win at resolution time**, so on macOS hardware paths are preferred over the pure-Rust impls (which sit at priority 100+).
 
+The codec ids are the ones the demuxers and the pure-Rust crates use (`h265` for HEVC, `mpeg4video` for MPEG-4 Part 2): an implementation is only found under the id of the stream, and the fallback only works between implementations of the same id. HEVC also answers to `hevc`.
+
 ## Opt-out
 
 Users who want to force the pure-Rust path globally can pass `--no-hwaccel` to the `oxideav` CLI; this sets `CodecPreferences { no_hardware: true }`, which the pipeline forwards to `oxideav_pipeline::make_decoder_with` / `make_encoder_with` so HW factories are skipped at dispatch time. The runtime context still registers VT — `oxideav list` shows the `*_videotoolbox` rows regardless of the flag — only resolution is biased.

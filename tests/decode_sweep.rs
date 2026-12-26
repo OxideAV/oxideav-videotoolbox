@@ -239,7 +239,12 @@ fn mpeg2_and_mpeg4_part2_sweep() {
             "mpeg2video",
             blob::make_mpeg2_decoder as fn(&CodecParameters) -> Result<Box<dyn Decoder>, Error>,
         ),
-        ("mpeg4", "m4v", "mpeg4", blob::make_mpeg4_part_two_decoder),
+        (
+            "mpeg4",
+            "m4v",
+            "mpeg4video",
+            blob::make_mpeg4_part_two_decoder,
+        ),
     ] {
         if !ffmpeg_has_encoder(&ffmpeg, encoder) {
             eprintln!("{encoder}: producer unavailable");

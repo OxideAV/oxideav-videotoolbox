@@ -1084,7 +1084,7 @@ fn register_installs_vp9_decode_only() {
 
 /// MPEG-4 Part 2 (Visual / ASP / DivX / Xvid) is decode-only — VideoToolbox
 /// exposes no MPEG-4 Pt 2 compression session — so its factory must install
-/// a decoder under `CodecId::new("mpeg4")` but NOT an encoder. This is the
+/// a decoder under `CodecId::new("mpeg4video")` but NOT an encoder. This is the
 /// MPEG-4 Pt 2 codec id; H.264 (MPEG-4 Pt 10) is registered separately
 /// under `CodecId::new("h264")` and has both decoder and encoder.
 #[test]
@@ -1095,7 +1095,7 @@ fn register_installs_mpeg4_part_two_decode_only() {
     }
     let mut ctx = oxideav_core::RuntimeContext::new();
     oxideav_videotoolbox::register(&mut ctx);
-    let cid = oxideav_core::CodecId::new("mpeg4");
+    let cid = oxideav_core::CodecId::new("mpeg4video");
     assert!(
         ctx.codecs.has_decoder(&cid),
         "no VT decoder registered for mpeg4"
@@ -1127,6 +1127,50 @@ fn register_installs_av1_decode_only() {
         !ctx.codecs.has_encoder(&cid),
         "VT must not register an AV1 encoder in round 8 (compression session is a follow-up round)"
     );
+}
+
+/// The ids streams arrive with. Containers and the pure-Rust crates agree
+/// on these names; a decoder registered under any other is never asked, and
+/// a tag that leads to another id finds no pure-Rust fallback there.
+#[test]
+fn registered_ids_are_the_ones_demuxers_use() {
+    use oxideav_core::{CodecTag, ProbeContext};
+    if oxideav_videotoolbox::sys::vtable().is_err() {
+        eprintln!("oxideav-videotoolbox: framework unavailable, skipping codec-id check");
+        return;
+    }
+    let mut ctx = oxideav_core::RuntimeContext::new();
+    oxideav_videotoolbox::register(&mut ctx);
+    for (id, encoder) in [
+        ("h264", true),        // avc1, V_MPEG4/ISO/AVC, stream_type 0x1B
+        ("h265", true),        // hvc1 / hev1, V_MPEGH/ISO/HEVC, 0x24
+        ("hevc", true),        // HEIC image sequences
+        ("h266", false),       // vvc1 / vvi1, 0x33
+        ("mpeg2video", false), // mp4v OTI 0x60..=0x65, V_MPEG2, 0x02
+        ("mpeg4video", false), // mp4v, V_MPEG4/ISO/ASP, 0x10, XVID
+        ("mjpeg", true),       // jpeg, V_MJPEG, MJPG
+        ("prores", true),      // apcn ..., V_PRORES
+        ("vp9", false),        // vp09, V_VP9
+        ("av1", false),        // av01, V_AV1
+    ] {
+        let id = CodecId::new(id);
+        assert!(ctx.codecs.has_decoder(&id), "no decoder for {id}");
+        assert_eq!(ctx.codecs.has_encoder(&id), encoder, "encoder for {id}");
+    }
+    for (tag, id) in [
+        (CodecTag::fourcc(b"hvc1"), "h265"),
+        (CodecTag::matroska("V_MPEGH/ISO/HEVC"), "h265"),
+        (CodecTag::fourcc(b"mp4v"), "mpeg4video"),
+        (CodecTag::fourcc(b"XVID"), "mpeg4video"),
+    ] {
+        let found = ctx.codecs.resolve_tag_ref(&ProbeContext::new(&tag));
+        assert_eq!(found.map(|c| c.as_str()), Some(id), "{tag:?}");
+    }
+    // A decoder states the id it was asked for.
+    let mut p = CodecParameters::video(CodecId::new("h265"));
+    (p.width, p.height) = (Some(64), Some(48));
+    let decoder = ctx.codecs.first_decoder(&p).expect("HEVC decoder");
+    assert_eq!(decoder.codec_id().as_str(), "h265");
 }
 
 /// VVC (H.266) is decode-only in round 11 — VideoToolbox does not expose
@@ -1809,7 +1853,7 @@ fn mpeg4_part_two_decode_against_ffmpeg() {
     };
 
     let dec_params = {
-        let mut p = CodecParameters::video(CodecId::new("mpeg4"));
+        let mut p = CodecParameters::video(CodecId::new("mpeg4video"));
         p.width = Some(width as u32);
         p.height = Some(height as u32);
         p.pixel_format = Some(PixelFormat::Yuv420P);

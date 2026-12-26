@@ -827,7 +827,6 @@ unsafe impl Send for VtEncoder {}
 impl VtEncoder {
     pub fn new_h264(params: &CodecParameters) -> Result<Box<dyn oxideav_core::Encoder>> {
         Self::create(
-            "h264",
             K_CM_VIDEO_CODEC_TYPE_H264,
             K_VT_H264_BASELINE,
             false,
@@ -836,17 +835,10 @@ impl VtEncoder {
     }
 
     pub fn new_hevc(params: &CodecParameters) -> Result<Box<dyn oxideav_core::Encoder>> {
-        Self::create(
-            "hevc",
-            K_CM_VIDEO_CODEC_TYPE_HEVC,
-            K_VT_HEVC_MAIN,
-            true,
-            params,
-        )
+        Self::create(K_CM_VIDEO_CODEC_TYPE_HEVC, K_VT_HEVC_MAIN, true, params)
     }
 
     fn create(
-        codec_id_str: &str,
         codec_type: u32,
         profile_level: &str,
         is_hevc: bool,
@@ -1085,7 +1077,7 @@ impl VtEncoder {
             // Non-fatal on older macOS; ignore.
         }
 
-        let mut output_params = CodecParameters::video(CodecId::new(codec_id_str));
+        let mut output_params = CodecParameters::video(params.codec_id.clone());
         output_params.width = Some(width as u32);
         output_params.height = Some(height as u32);
         output_params.pixel_format = Some(PixelFormat::Yuv420P);
@@ -1093,7 +1085,7 @@ impl VtEncoder {
         output_params.bit_rate = params.bit_rate;
 
         Ok(Box::new(VtEncoder {
-            codec_id: CodecId::new(codec_id_str),
+            codec_id: params.codec_id.clone(),
             session,
             state,
             output_queue: VecDeque::new(),

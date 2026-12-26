@@ -151,6 +151,10 @@ pub mod pixbuf;
 pub fn register(ctx: &mut oxideav_core::RuntimeContext) {
     use oxideav_core::{CodecCapabilities, CodecId, CodecInfo, CodecTag};
 
+    /// Demuxers say `h265`; image sequences and command lines also ask for
+    /// `hevc`. The pure-Rust crate answers to both.
+    const HEVC_IDS: [&str; 2] = ["h265", "hevc"];
+
     // Confirm the framework loads before registering factories.
     match sys::vtable() {
         Ok(_) => {}
@@ -204,30 +208,34 @@ pub fn register(ctx: &mut oxideav_core::RuntimeContext) {
         .with_hardware(true)
         .with_priority(10);
 
-    ctx.codecs.register(
-        CodecInfo::new(CodecId::new("hevc"))
-            .capabilities(hevc_caps.clone().with_decode())
-            .decoder(decoder::HevcVtDecoder::make)
-            .tags([
-                CodecTag::fourcc(b"hvc1"),
-                CodecTag::fourcc(b"hev1"),
-                CodecTag::matroska("V_MPEGH/ISO/HEVC"),
-            ]),
-    );
+    for id in HEVC_IDS {
+        ctx.codecs.register(
+            CodecInfo::new(CodecId::new(id))
+                .capabilities(hevc_caps.clone().with_decode())
+                .decoder(decoder::HevcVtDecoder::make)
+                .tags([
+                    CodecTag::fourcc(b"hvc1"),
+                    CodecTag::fourcc(b"hev1"),
+                    CodecTag::matroska("V_MPEGH/ISO/HEVC"),
+                ]),
+        );
+    }
 
     // ── HEVC encoder ───────────────────────────────────────────────────────
-    ctx.codecs.register(
-        CodecInfo::new(CodecId::new("hevc"))
-            .capabilities(
-                CodecCapabilities::video("hevc_videotoolbox")
-                    .with_lossy(true)
-                    .with_intra_only(false)
-                    .with_hardware(true)
-                    .with_priority(10)
-                    .with_encode(),
-            )
-            .encoder(encoder::make_hevc_encoder),
-    );
+    for id in HEVC_IDS {
+        ctx.codecs.register(
+            CodecInfo::new(CodecId::new(id))
+                .capabilities(
+                    CodecCapabilities::video("hevc_videotoolbox")
+                        .with_lossy(true)
+                        .with_intra_only(false)
+                        .with_hardware(true)
+                        .with_priority(10)
+                        .with_encode(),
+                )
+                .encoder(encoder::make_hevc_encoder),
+        );
+    }
 
     // ── JPEG decoder ───────────────────────────────────────────────────────
     let jpeg_caps = CodecCapabilities::video("mjpeg_videotoolbox")
@@ -334,7 +342,7 @@ pub fn register(ctx: &mut oxideav_core::RuntimeContext) {
         .with_priority(10);
 
     ctx.codecs.register(
-        CodecInfo::new(CodecId::new("mpeg4"))
+        CodecInfo::new(CodecId::new("mpeg4video"))
             .capabilities(mpeg4_caps.clone().with_decode())
             .decoder(blob::make_mpeg4_part_two_decoder)
             .tags([
