@@ -12,12 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - VP9 / AV1: the supplemental-decoder request (`VTRegisterSupplementalVideoDecoderIfAvailable`, `VTUtilities.h`) is made once per process and codec type before the first session or probe; the symbol is resolved optionally and its absence (macOS before 11.0, iOS-family before 26.2) changes nothing
 - `hardware_decode_supported(codec_type)`: `VTIsHardwareDecodeSupported` behind the same request
 - VP9 sessions get a `vpcC` configuration record built from the key frame's header (rebuilt when a key frame changes it)
+- tests: `hostile_params` (reduced fuzz-corpus `hvcC` records, truncated sets, in-band sets, every single-byte SPS corruption of the vendored H.264 / HEVC streams is refused typed or opens)
 - tests: `supplemental` (probe before / after the request, VP9 + AV1 sessions, vendored 64x64 / 128x128 VP9 and 64x64 AV1 streams decoded identical to their expected pictures), optional-symbol and once-only gate unit tests, `vpcC` records against observed box bytes
 
 ### Fixed
 
 - VP9 hardware decode never engaged on macOS: session creation ended in `kVTCouldNotFindVideoDecoderErr` because the decoder was never requested, and then needed the configuration record
 - a VP9 stream entered on an inter frame reports `Unsupported` rather than an untyped session error
+- hostile or odd H.264 / HEVC parameter sets no longer end in an untyped error (`CMVideoFormatDescriptionCreateFromHEVCParameterSets: OSStatus -12714`): an SPS the stream syntax rules out is `InvalidData` before the OS is called, sets the OS declines are `Unsupported`
+- decoder failures are typed at every stage: format-description refusals (`cm_format_error`), session refusals (always `Unsupported` unless attributed to the data), decode-call and output-callback statuses (bad data / missing reference → `InvalidData`, the decoder giving up → `Unsupported`); allocation failures are `ResourceExhausted`
 - Register HEVC as `h265` and MPEG-4 Part 2 as `mpeg4video`, the ids files arrive with
 
 ## [0.0.8](https://github.com/OxideAV/oxideav-videotoolbox/compare/v0.0.7...v0.0.8) - 2026-12-24

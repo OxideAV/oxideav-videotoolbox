@@ -23,8 +23,9 @@ Every non-zero `OSStatus` is rendered with its symbolic header name —
 e.g. `VTDecompressionSessionCreate: OSStatus -12906
 (kVTCouldNotFindVideoDecoderErr)` — via `sys::describe_os_status`, which
 covers the error enums of `VideoToolbox/VTErrors.h`, CoreMedia's
-`CMBlockBuffer.h` / `CMFormatDescription.h` / `CMSampleBuffer.h`, and
-CoreVideo's `CVReturn.h`. Statuses are classified onto the typed core
+`CMBlockBuffer.h` / `CMFormatDescription.h` /
+`CMFormatDescriptionBridge.h` / `CMSampleBuffer.h`, and CoreVideo's
+`CVReturn.h`. Statuses are classified onto the typed core
 error surface:
 
 * `Error::Unsupported` — the "not available on this host" family
@@ -34,7 +35,28 @@ error surface:
   `kVTPropertyNotSupportedErr`, `kVTPixelTransferNotSupportedErr`,
   needs-Rosetta, …) — the registry retries the pure-Rust impl.
 * `Error::InvalidData` — `kVTParameterErr`, `kVTVideoDecoderBadDataErr`.
-* `Error::Other` — malfunctions, allocation failures, unknown codes.
+* `Error::ResourceExhausted` — allocation failures
+  (`kVTAllocationFailedErr`, the CoreMedia buffer / description
+  allocation statuses).
+* `Error::Other` — what is left: encoder malfunctions and codes no
+  bound header names.
+
+Decoders never report a stream-driven failure as `Error::Other`; each
+stage has its own rule:
+
+| Stage | `InvalidData` | `Unsupported` |
+|-------|---------------|---------------|
+| H.264 / HEVC parameter sets, before the OS is called | an SPS `oxideav-bitstream` finds truncated or out of range | — (a set using a tool the parser does not model is passed on) |
+| Format description (`CMVideoFormatDescriptionCreate*`) | `kCMFormatDescription{,Bridge}Error_Invalid*` — for H.264 / HEVC only `Unsupported`, since the sets already passed the syntax check | every other status |
+| Session creation (`VTDecompressionSessionCreate`) | `kVTParameterErr`, `kVTVideoDecoderBadDataErr` | every other status |
+| Decode call and output callback | `kVTVideoDecoderBadDataErr`, `kVTVideoDecoderReferenceMissingErr` | the host family above, plus the decoder giving up (`kVTVideoDecoderMalfunctionErr`, `kVTSessionMalfunctionErr`, `kVTInvalidSessionErr`, `kVTVideoDecoderUnknownErr`, …) |
+
+With a configuration record in `CodecParameters::extradata` (`avcC` /
+`hvcC` / Annex-B sets) all of the first three stages run inside the
+decoder factory, so a refusal is a construction error — the point where
+`oxideav_pipeline::make_decoder_with` moves on to the next
+implementation. Sets that only arrive in the stream are judged on the
+packet that carries them.
 
 Errors reported by VT's output callbacks surface once — at the end of
 the `send_packet` / `send_frame` that caused them, at `flush`, or from
