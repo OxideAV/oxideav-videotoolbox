@@ -113,6 +113,15 @@
 //! the round-13 cadence parsers and are shared between the two
 //! encoder backends.
 //!
+//! # Supplemental decoders
+//!
+//! VideoToolbox registers some decoders only on request
+//! (`VTRegisterSupplementalVideoDecoderIfAvailable`, `VTUtilities.h`,
+//! macOS 11.0+ / iOS 26.2+). The bridge resolves that entry point
+//! optionally and calls it once per process for VP9 and for AV1, right
+//! before the first session or [`hardware_decode_supported`] probe of
+//! that type. Where the entry point does not exist nothing is called.
+//!
 //! # Workspace policy
 //!
 //! Calling a system OS framework via FFI is the same shape as calling
@@ -138,6 +147,20 @@ mod shape;
 #[doc(hidden)] // CVPixelBuffer ⇄ VideoFrame plumbing shared by the decoders
 #[cfg(feature = "registry")]
 pub mod pixbuf;
+
+/// Whether this system reports hardware decode support for the
+/// `CMVideoCodecType` four-character code `codec_type` (for example
+/// `'vp09'` = `0x7670_3039` for VP9, `'av01'` = `0x6176_3031` for AV1).
+///
+/// For VP9 and AV1 the answer is taken after VideoToolbox has been asked
+/// (once per process) to register its supplemental decoder for the type,
+/// the same request every decoder session of this crate makes first — so
+/// the probe and the sessions see the same set of decoders. `None` when
+/// the framework or the probe is unavailable on this system; `Some(true)`
+/// does not promise the hardware is free at any given moment.
+pub fn hardware_decode_supported(codec_type: u32) -> Option<bool> {
+    sys::hardware_decode_supported(codec_type)
+}
 
 /// Register VideoToolbox hardware factories: H.264 / HEVC / JPEG / ProRes
 /// decode + encode, plus MPEG-2 video, VP9, MPEG-4 Part 2, AV1, and VVC
