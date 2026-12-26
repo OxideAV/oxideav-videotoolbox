@@ -44,7 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Every parser the bridge had of its own is gone: framing, `avcC` / `hvcC` / `vvcC` records, parameter sets, slice and picture headers, order counts (H.264, HEVC, VVC), MPEG-2 picture headers and MPEG-4 Part 2 start codes are read by `oxideav-bitstream` 0.0.6, now the required version. The internal `nalparse` module is replaced by `nalfront`, which only drives those parsers
+- The H.264 / HEVC / VVC decoders no longer parse anything themselves: framing, `avcC` / `hvcC` / `vvcC` records, parameter sets, slice and picture headers and order counts are read by `oxideav-bitstream` 0.0.6, now the required version, as are the MPEG-2 picture headers and the MPEG-4 Part 2 VOP kind and configuration prefix. The internal `nalparse` module is replaced by `nalfront`, which only drives those parsers
 - Parameter sets are kept in `oxideav_bitstream::nal::ParameterSetStore` (one slot per id the standards allow, a size limit per unit): no stream can make the decoder grow. A parameter set whose id is unreadable or out of range is `InvalidData` and is not kept
 - A packet with several pictures is cut where the stream parser reports the first slice of the next picture (H.264 §7.4.1.2.4 and its H.265 / H.266 counterparts) instead of on one bit of the slice header. A slice whose header the parser cannot read stays with the picture before it
 - HEVC order counts need a slice header `oxideav-bitstream` reads in full; streams with an SCC, multilayer or 3D SPS extension come out in decode order until it does

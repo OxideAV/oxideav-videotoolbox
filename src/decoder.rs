@@ -38,8 +38,8 @@
 //!   due, a new coded video sequence starts, or `flush` — the
 //!   `VTDecompressionSessionWaitForAsynchronousFrames` barrier — drains
 //!   everything.
-//! * **Syntax.** Every bit of stream syntax is read by
-//!   `oxideav-bitstream`; this crate holds no parser of its own.
+//! * **Syntax.** Every bit of stream syntax these decoders need is read
+//!   by `oxideav-bitstream`; they hold no parser of their own.
 //! * **Labels.** The output label is negotiated once (see
 //!   [`crate::pixbuf`]): the container's declared pixel format when
 //!   VideoToolbox can emit it, otherwise the layout the SPS describes

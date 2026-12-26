@@ -4,7 +4,7 @@
 //! *decode* order, so the bridge has to know, without decoding, where a
 //! picture starts, where decoding can start, and where each picture
 //! belongs in display order. Every syntax element behind those answers
-//! is read by `oxideav-bitstream`; nothing in this crate reads a
+//! is read by `oxideav-bitstream`; nothing in these decoders reads a
 //! parameter set, a slice header, a configuration record or a start
 //! code itself. This module drives the shared parsers:
 //!

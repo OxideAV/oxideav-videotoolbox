@@ -17,11 +17,12 @@ categories = ["multimedia::encoding", "multimedia::video", "hardware-support"]
 # tooling consumers can depend on `oxideav-videotoolbox` with
 # `default-features = false` and avoid the framework dependency tree.
 oxideav-core = { version = "0.1", optional = true }
-# Every bit of stream syntax the decoders need: framing, configuration
-# records, parameter sets (and the bounded store that keeps them), slice
-# and picture headers, order counts, MPEG-2 / MPEG-4 Part 2 / VP9 / AV1
+# The stream syntax the decoders need: framing, configuration records,
+# parameter sets (and the bounded store that keeps them), slice and
+# picture headers, order counts, MPEG-2 / MPEG-4 Part 2 / VP9 / AV1
 # headers. Hardware bridges take their bitstream facts from this crate,
-# never from a codec crate, and carry no parser of their own.
+# never from a codec crate; the H.264 / HEVC / VVC decoders carry no
+# parser of their own.
 oxideav-bitstream = { version = "0.0.6", optional = true }
 
 # `dlsym` (the runtime loader) is pulled on macOS + iOS targets — every
