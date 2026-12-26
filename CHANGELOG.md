@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.11](https://github.com/OxideAV/oxideav-videotoolbox/compare/v0.0.10...v0.0.11) - 2026-12-26
+
+### Other
+
+- README, CHANGELOG: stream reading moved to oxideav-bitstream 0.0.7
+- Read JPEG, MPEG, AV1 and VVC helpers with oxideav-bitstream
+- Order HEVC sequences with SPS extensions; tell unread pictures apart
+
 ### Fixed
 
 - HEVC streams whose sequence parameter set carries a multilayer, 3D or screen content coding extension come out in display order again, with their picture size and sample layout known before the first picture (0.0.10 left their pictures in decode order): the stream parser accepts such sequences and the SPS is read through its general syntax
