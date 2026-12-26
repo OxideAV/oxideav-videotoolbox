@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.9](https://github.com/OxideAV/oxideav-videotoolbox/compare/v0.0.8...v0.0.9) - 2026-12-26
+
+### Other
+
+- Accept a typed refusal where the host reports a decoder it cannot provide
+- Document the per-stage decoder error typing
+- Type every decoder failure; refuse broken parameter sets before the OS
+- Document the supplemental decoder request and the VP9 configuration record
+- Test supplemental decoder registration end to end
+- Request the supplemental VP9 / AV1 decoders before sessions and probes
+- Merge master (v0.0.8) into hevc-codec-id
+- Register HEVC and MPEG-4 Part 2 under the ids streams have
+
 ### Added
 
 - VP9 / AV1: the supplemental-decoder request (`VTRegisterSupplementalVideoDecoderIfAvailable`, `VTUtilities.h`) is made once per process and codec type before the first session or probe; the symbol is resolved optionally and its absence (macOS before 11.0, iOS-family before 26.2) changes nothing
