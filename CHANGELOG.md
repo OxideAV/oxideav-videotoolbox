@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- HEVC streams whose sequence parameter set carries a multilayer, 3D or screen content coding extension come out in display order again, with their picture size and sample layout known before the first picture (0.0.10 left their pictures in decode order): the stream parser accepts such sequences and the SPS is read through its general syntax
+- A coded picture whose slice header cannot be read (its parameter sets are missing or were refused) is still told apart from the picture before it, by the first syntax element of its slices; such pictures used to be handed over as one sample
+- A length-prefixed sample cut short keeps the NAL units that arrived whole (as up to 0.0.9) instead of being dropped
+- JPEG: the layout of a frame follows the ratio of its sampling factors, so 4:2:2 written as `2x2, 1x2, 1x2` is reported as `YuvJ422P` by `blob::jpeg_sof_label` (and refused as a 4:2:2 scan) instead of as an unknown frame type
+- `blob::split_vvc_access_units` keeps the slices of one picture together: a slice opens an access unit only when it carries its picture header
+- `av1C` records and `blob::parse_av1_seq_header_fields` state the fields of the whole sequence header (several operating points, timing and decoder model information included); a sequence header that does not parse gets the 8-bit 4:2:0 main-profile fields and is still carried verbatim
+
+### Added
+
+- `decoder::NalCodec::starts_picture` and `decoder::NalCodec::starts_access_unit` are back (public up to 0.0.9), for H.266 too, answered by `oxideav-bitstream`
+
+### Changed
+
+- `oxideav-bitstream` 0.0.7 is required and does all the remaining stream reading: access unit boundaries, length-prefixed samples, JPEG frame headers, MPEG-2 / MPEG-4 Part 2 picture splitting, AV1 OBU walking and `av1C` records, the VVC Annex B helpers of `blob`, and the length-prefixed output of the H.264 / HEVC encoders. The crate has no bit reader, start code or marker scanner of its own
+
 ## [0.0.10](https://github.com/OxideAV/oxideav-videotoolbox/compare/v0.0.9...v0.0.10) - 2026-12-26
 
 ### Fixed

@@ -336,7 +336,10 @@ sequence, and in full at `flush`. An H.264 picture with
 `memory_management_control_operation` 5 starts a sequence for this
 purpose, like an IDR picture. RASL pictures
 of the CRA picture decoding starts at are passed over (H.265 / H.266
-§8.3.3).
+§8.3.3). An HEVC sequence whose parameter sets carry a multilayer, 3D or
+screen content coding extension is ordered and described like any
+other (its general syntax and the head of each slice header are read);
+whether its pictures decode is VideoToolbox's call.
 
 MPEG-2 reference pictures wait for the next reference picture, so
 B-pictures come out ahead of it.
@@ -356,9 +359,17 @@ description and re-created only if it does not accept it. HEVC layers
 above the base one are left out. Each packet is read as length-prefixed (the
 record's `lengthSizeMinusOne + 1`, 4 without a record) or Annex B —
 a length prefix that spells a start code (`00 00 01 xx`) is resolved by
-the record's length size. Packets holding several coded pictures are
+the record's length size. A length-prefixed sample cut short keeps the
+NAL units that arrived whole. Packets holding several coded pictures are
 split into access units on the H.264 §7.4.1.2.3 / H.265 §7.4.2.4.4
-boundaries.
+boundaries; a picture whose slice header cannot be read (no parameter
+sets for it) still starts where the first syntax element of its slice
+says so.
+
+The crate has no bit reader, start code scanner or marker scanner of
+its own: JPEG frame headers, MPEG-2 / MPEG-4 Part 2 picture splitting,
+AV1 OBUs and `av1C`, VP9 headers and the NAL-unit codecs are all read
+with `oxideav-bitstream`.
 
 An H.264 frame coded as a field pair is two access units, in one packet
 or two. The first field waits for the second and both go in one
