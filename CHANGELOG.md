@@ -29,6 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Out-of-range H.264 / HEVC parameter set fields no longer overflow
 - Interlaced H.264 the video chip refuses is left to the next decoder: VideoToolbox's own software gives inexact pictures
 
+## [0.0.8](https://github.com/OxideAV/oxideav-videotoolbox/compare/v0.0.7...v0.0.8) - 2026-12-24
+
+### Other
+
+- Move to dlsym 0.2
+
 ## [0.0.7](https://github.com/OxideAV/oxideav-videotoolbox/compare/v0.0.6...v0.0.7) - 2026-12-13
 
 ### Other
