@@ -460,7 +460,9 @@ pub fn sps_output_size(codec: NalCodec, nal: &[u8]) -> Option<(u32, u32)> {
 /// first one the syntax rules out.
 #[doc(hidden)]
 pub fn validate_param_sets(codec: NalCodec, ps: &ParamSets) -> Result<()> {
-    ps.sets[1].iter().try_for_each(|sps| validate_sps(codec, sps))
+    ps.sets[1]
+        .iter()
+        .try_for_each(|sps| validate_sps(codec, sps))
 }
 
 // ─────────────────────────── Shared NAL-stream decoder ───────────────────────
@@ -633,7 +635,10 @@ impl NalVtDecoder {
     /// `true` for an SPS NAL unit the store does not hold.
     fn is_new_sps(&self, nal: &[u8]) -> bool {
         self.codec.parameter_set_kind(nal) == Some(ParameterSetKind::Sps)
-            && !self.params.iter(ParameterSetKind::Sps).any(|held| held == nal)
+            && !self
+                .params
+                .iter(ParameterSetKind::Sps)
+                .any(|held| held == nal)
     }
 
     /// The SPS at the head of the format description: the one the last
@@ -674,7 +679,9 @@ impl NalVtDecoder {
     /// active SPS describes, else 8-bit 4:2:0. Re-negotiated only when
     /// the SPS changes its layout or range.
     fn negotiate_target(&mut self) -> Result<()> {
-        let facts = self.active_sps().and_then(|sps| sps_facts(self.codec, sps).ok());
+        let facts = self
+            .active_sps()
+            .and_then(|sps| sps_facts(self.codec, sps).ok());
         let sps_label = facts.and_then(|f| f.label);
         let color = facts.map_or(self.color, |f| f.color);
         let same_range = color.range == self.color.range;
@@ -706,7 +713,8 @@ impl NalVtDecoder {
 
     /// Output size the active SPS describes.
     fn active_size(&self) -> Option<(u32, u32)> {
-        self.active_sps().and_then(|sps| sps_output_size(self.codec, sps))
+        self.active_sps()
+            .and_then(|sps| sps_output_size(self.codec, sps))
     }
 
     /// State the output description the active parameter sets predict
@@ -779,9 +787,11 @@ impl NalVtDecoder {
             ),
             // CoreMedia has no VVC counterpart of the two above.
             NalCodec::Vvc => {
-                let size = self.active_size().ok_or_else(|| {
-                    Error::unsupported("videotoolbox: h266 SPS states no picture size")
-                })?;
+                let Some(size) = self.active_size() else {
+                    return Err(Error::unsupported(
+                        "videotoolbox: h266 SPS states no picture size",
+                    ));
+                };
                 let atom = self.vvcc_atom()?;
                 return blob::create_video_format_description(
                     vt,
@@ -1338,7 +1348,10 @@ mod tests {
     fn interlaced_policy_option() {
         use InterlacedPolicy::*;
         assert_eq!(parse_interlaced_policy("hardware"), Some(HardwareOnly));
-        assert_eq!(parse_interlaced_policy(" Hardware_Only "), Some(HardwareOnly));
+        assert_eq!(
+            parse_interlaced_policy(" Hardware_Only "),
+            Some(HardwareOnly)
+        );
         assert_eq!(parse_interlaced_policy("any"), Some(Any));
         assert_eq!(parse_interlaced_policy("sometimes"), None);
     }
@@ -1349,7 +1362,10 @@ mod tests {
     fn parameter_sets_are_checked_against_the_syntax() {
         let ps = ParamSets::from_extradata(NalCodec::H264, H264).expect("in-band sets");
         assert!(validate_param_sets(NalCodec::H264, &ps).is_ok());
-        assert_eq!(sps_output_size(NalCodec::H264, &ps.sets[1][0]), Some((48, 32)));
+        assert_eq!(
+            sps_output_size(NalCodec::H264, &ps.sets[1][0]),
+            Some((48, 32))
+        );
         let mut cut = ps.clone();
         cut.sets[1][0].truncate(2);
         assert!(matches!(
