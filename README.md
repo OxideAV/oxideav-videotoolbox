@@ -270,10 +270,11 @@ without saying so, and that software is not always exact:
   and field macroblocks (x264, MBAFF), 26 of 60 pictures of one clip
   differ, and up to 38 of 40 with weighted B-pictures, in few samples but
   by up to 236. AVFoundation alone gives the same pictures as this bridge.
-  The bridge therefore asks for the chip or nothing here, and answers
+  By default the bridge leaves the choice to VideoToolbox, as it does
+  for every other stream. With `options["interlaced"]` set to `hardware`
+  it asks for the chip or nothing for these streams, and answers
   `Error::Unsupported` when there is none, so that the exact pure-Rust
-  decoder takes over. `options["hardware"]` set to `enable` gets
-  VideoToolbox's own choice back.
+  decoder takes over (`options["hardware"]`, when set, wins).
 * MPEG-2 and MPEG-4 Part 2. Every picture differs, by 0.2 on average and
   58 at most, mostly in the chroma planes; the pure-Rust MPEG-2 decoder
   stays within 3 of the reference. The bridge still offers both; use
@@ -321,9 +322,10 @@ picture size.
 VideoToolbox returns pictures in decode order on the M-series media
 engine (`kVTDecodeFrame_EnableTemporalProcessing` and the asynchronous
 flag only defer the callbacks). The H.264 / HEVC / VVC decoders derive
-every picture's order count from its slice or picture header (`nalparse`:
-H.264 §8.2.1 for all three `pic_order_cnt_type`s, H.265 and H.266
-§8.3.1) and hold pictures in
+every picture's order count from its slice or picture header (read by
+`oxideav-bitstream`, which holds every parser the bridge uses: H.264
+§8.2.1 for all three `pic_order_cnt_type`s, H.265 and H.266 §8.3.1) and
+hold pictures in
 a buffer sorted by order count, releasing them when the stream's reorder
 depth is exceeded (H.264 VUI `max_num_reorder_frames`, else the level's
 `MaxDpbFrames`; H.265 `sps_max_num_reorder_pics`; H.266
@@ -347,7 +349,9 @@ does not take, are delivered as decoded.
 H.264 / HEVC / VVC accept both framings: the `avcC` / `hvcC` / `vvcC`
 configuration record (or Annex-B parameter sets) in `CodecParameters::extradata`
 builds the session at construction. In-band parameter sets are filed by
-id next to the others; when they change, the session is offered the new
+id next to the others, in a store with one slot per id the standards
+allow (a stream cannot make it grow); when they change, the session is
+offered the new
 description and re-created only if it does not accept it. HEVC layers
 above the base one are left out. Each packet is read as length-prefixed (the
 record's `lengthSizeMinusOne + 1`, 4 without a record) or Annex B —
