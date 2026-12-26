@@ -17,8 +17,11 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
-use oxideav_core::{CodecId, CodecParameters, Error, Frame, Packet, PixelFormat, Result, TimeBase};
+use oxideav_core::{
+    CodecId, CodecParameters, ColorRange, Error, Frame, Packet, PixelFormat, Result, TimeBase,
+};
 
+use crate::pixbuf;
 use crate::sys::{self, CMTime, K_OS_STATUS_NO_ERROR};
 
 // kCMVideoCodecType_H264 = 'avc1' = 0x61766331
@@ -319,6 +322,16 @@ pub(crate) fn frame_duration_us(params: &CodecParameters) -> Option<i64> {
         Some(dur as i64)
     } else {
         None
+    }
+}
+
+/// Time of the `index`th frame of a source that states none, in µs: at
+/// the caller's cadence, or at the nominal 30 frames a second. The rate
+/// control works from these times.
+pub(crate) fn frame_time(index: i64, duration_us: Option<i64>) -> i64 {
+    match duration_us {
+        Some(us) => index.saturating_mul(us),
+        None => index.saturating_mul(i64::from(TICKS_PER_SECOND)) / 30,
     }
 }
 
@@ -642,16 +655,82 @@ fn hevc_profile_string(opt: &str) -> Option<&'static str> {
     }
 }
 
-// kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange = '420v'
-const K_CV_PIXEL_FORMAT_NV12: u32 = 0x34323076;
+/// The pixel format to hand the frames of a stream over in. The encoders
+/// here take 8-bit 4:2:0 alone (the frames are converted to its
+/// bi-planar form), in the range the stream has: the encoder records it,
+/// and the JPEG one, whose output is always full range, converts from
+/// it. Any other layout is refused, so the caller converts first or
+/// picks another encoder; read as 4:2:0 bytes it would come out garbled.
+pub(crate) fn input_pixel_format(params: &CodecParameters) -> Result<u32> {
+    let label = params.pixel_format.unwrap_or(PixelFormat::Yuv420P);
+    if !matches!(label, PixelFormat::Yuv420P | PixelFormat::YuvJ420P) {
+        return Err(Error::unsupported(format!(
+            "videotoolbox: cannot encode {label:?} frames, only 8-bit 4:2:0"
+        )));
+    }
+    let full_range = params.color_signal.range == ColorRange::Full
+        || label.implied_color_range() == Some(ColorRange::Full);
+    Ok(if full_range {
+        pixbuf::FOURCC_420F
+    } else {
+        pixbuf::FOURCC_420V
+    })
+}
 
 // ─────────────────────────── Callback state ───────────────────────────────────
 
+/// One encoded access unit as the callback files it.
+pub(crate) struct Encoded {
+    pub data: Vec<u8>,
+    /// From the NAL-type scan in `extract_annex_b` (IDR for H.264;
+    /// IDR_W_RADL / IDR_N_LP / CRA for HEVC); always set for the
+    /// intra-only codecs.
+    pub keyframe: bool,
+    /// Timestamps of the sample buffer, in µs.
+    pub pts: Option<i64>,
+    pub dts: Option<i64>,
+}
+
+impl Encoded {
+    /// `data` with the timestamps of the sample buffer it came in. The
+    /// decode time is only there when it differs from the presentation
+    /// time.
+    ///
+    /// # Safety
+    /// `sample_buffer` must be a valid `CMSampleBuffer`.
+    pub unsafe fn new(
+        vt: &sys::Vtable,
+        sample_buffer: sys::CMSampleBufferRef,
+        data: Vec<u8>,
+        keyframe: bool,
+    ) -> Self {
+        let pts = unsafe { (vt.cm_sample_get_pts)(sample_buffer) }.ticks(TICKS_PER_SECOND);
+        let dts = unsafe { (vt.cm_sample_get_dts)(sample_buffer) }.ticks(TICKS_PER_SECOND);
+        Encoded {
+            data,
+            keyframe,
+            pts,
+            dts: dts.or(pts),
+        }
+    }
+
+    pub fn into_packet(self, duration: Option<i64>) -> Packet {
+        let time_base = TimeBase::new(1, i64::from(TICKS_PER_SECOND));
+        let mut packet = Packet::new(0, time_base, self.data).with_keyframe(self.keyframe);
+        packet.pts = self.pts;
+        packet.dts = self.dts;
+        packet.duration = duration;
+        packet
+    }
+}
+
+/// Time base of the output packets, and timescale of the CMTimes given
+/// to VideoToolbox.
+pub(crate) const TICKS_PER_SECOND: i32 = 1_000_000;
+
 struct EncCallbackState {
-    /// `(annex_b_data, is_keyframe)` per encoded access unit. The
-    /// keyframe bit comes from the NAL-type scan in `extract_annex_b`
-    /// (IDR for H.264; IDR_W_RADL / IDR_N_LP / CRA for HEVC).
-    packets: VecDeque<(Vec<u8>, bool)>,
+    /// Encoded access units, in decode order.
+    packets: VecDeque<Encoded>,
     error: Option<String>,
     is_hevc: bool,
 }
@@ -883,7 +962,10 @@ unsafe extern "C" fn comp_callback(
 
     let is_hevc = guard.is_hevc;
     match unsafe { extract_annex_b(vt, sample_buffer, is_hevc) } {
-        Ok(entry) => guard.packets.push_back(entry),
+        Ok((data, keyframe)) => {
+            let encoded = unsafe { Encoded::new(vt, sample_buffer, data, keyframe) };
+            guard.packets.push_back(encoded);
+        }
         Err(e) => guard.error = Some(e.to_string()),
     }
 }
@@ -899,6 +981,8 @@ pub struct VtEncoder {
     pts_counter: i64,
     width: usize,
     height: usize,
+    /// `kCVPixelFormatType_*` of the frames handed over.
+    input_format: u32,
     /// Per-frame duration in the output time base (µs), derived from the
     /// caller's frame rate (`options["expected_frame_rate"]` or
     /// `params.frame_rate`). `None` when no cadence is known — output
@@ -931,6 +1015,7 @@ impl VtEncoder {
         params: &CodecParameters,
     ) -> Result<Box<dyn oxideav_core::Encoder>> {
         let vt = sys::vtable().map_err(|e| Error::unsupported(format!("videotoolbox: {e}")))?;
+        let input_format = input_pixel_format(params)?;
 
         let width = params.width.unwrap_or(320) as usize;
         let height = params.height.unwrap_or(240) as usize;
@@ -976,12 +1061,11 @@ impl VtEncoder {
 
         // Configure properties.
         // Allow frame reordering = false (reduces latency, simpler test).
-        let bool_false = unsafe { sys::cf_number_i32(vt, 0) };
+        // The property is a CFBoolean and defaults to true.
         let reorder_key = unsafe { sys::cf_string(vt, K_VT_ALLOW_FRAME_REORDER) };
         unsafe {
-            (vt.vt_session_set_property)(session, reorder_key, bool_false);
+            (vt.vt_session_set_property)(session, reorder_key, vt.cf_boolean_false);
             (vt.cf_release)(reorder_key);
-            (vt.cf_release)(bool_false);
         }
 
         // Profile level — `options["profile"]` (case-insensitive) overrides
@@ -1022,14 +1106,11 @@ impl VtEncoder {
             }
         }
 
-        // Real-time = true (kCFBooleanTrue = a special CF singleton, but VT
-        // also accepts a CFNumber 1).
-        let bool_true = unsafe { sys::cf_number_i32(vt, 1) };
+        // Real-time = true (a CFBoolean too).
         let rt_key = unsafe { sys::cf_string(vt, K_VT_REAL_TIME) };
         unsafe {
-            (vt.vt_session_set_property)(session, rt_key, bool_true);
+            (vt.vt_session_set_property)(session, rt_key, vt.cf_boolean_true);
             (vt.cf_release)(rt_key);
-            (vt.cf_release)(bool_true);
         }
 
         // Quality knob — `options["quality"]` parsed as a Float32 in
@@ -1166,7 +1247,8 @@ impl VtEncoder {
         let mut output_params = CodecParameters::video(params.codec_id.clone());
         output_params.width = Some(width as u32);
         output_params.height = Some(height as u32);
-        output_params.pixel_format = Some(PixelFormat::Yuv420P);
+        output_params.pixel_format = params.pixel_format.or(Some(PixelFormat::Yuv420P));
+        output_params.color_signal = params.color_signal;
         output_params.frame_rate = params.frame_rate;
         output_params.bit_rate = params.bit_rate;
 
@@ -1179,6 +1261,7 @@ impl VtEncoder {
             pts_counter: 0,
             width,
             height,
+            input_format,
             frame_duration_us: frame_duration_us(params),
         }))
     }
@@ -1189,7 +1272,7 @@ impl VtEncoder {
         vt: &sys::Vtable,
         frame: &oxideav_core::VideoFrame,
     ) -> Result<sys::CVPixelBufferRef> {
-        i420_to_nv12_pixel_buffer(vt, frame, self.width, self.height)
+        i420_to_nv12_pixel_buffer(vt, frame, self.width, self.height, self.input_format)
     }
 }
 
@@ -1242,8 +1325,9 @@ unsafe extern "C" fn release_planes(
     }
 }
 
-/// Convert an I420 `VideoFrame` → biplanar NV12 `CVPixelBuffer`
-/// (`'420v'`), the layout VT's hardware encoders prefer. Shared by the
+/// Convert an I420 `VideoFrame` → biplanar NV12 `CVPixelBuffer` of
+/// `pixel_format` (`'420v'` or `'420f'`, see [`input_pixel_format`]), the
+/// layout VT's hardware encoders prefer. Shared by the
 /// H.264 / HEVC path here and the MJPEG / ProRes path in `blob.rs`.
 ///
 /// The NV12 copy is heap-owned (`PlaneBoxes`) and handed to CoreVideo
@@ -1254,6 +1338,7 @@ pub(crate) fn i420_to_nv12_pixel_buffer(
     frame: &oxideav_core::VideoFrame,
     width: usize,
     height: usize,
+    pixel_format: u32,
 ) -> Result<sys::CVPixelBufferRef> {
     if frame.planes.len() < 3 {
         return Err(Error::invalid("expected I420 frame with 3 planes"));
@@ -1330,7 +1415,7 @@ pub(crate) fn i420_to_nv12_pixel_buffer(
             std::ptr::null_mut(),
             width,
             height,
-            K_CV_PIXEL_FORMAT_NV12,
+            pixel_format,
             std::ptr::null_mut(), // dataPtr (base of all planes combined, can be NULL)
             0,                    // dataSize
             2,
@@ -1364,13 +1449,17 @@ impl Drop for VtEncoder {
             // down, then CFRelease the object reference — sessions are CF
             // objects and invalidating alone leaks them.
             unsafe {
+                // A frame whose completion failed is still pending, and
+                // its callback writes to `self.state`: let it return
+                // first. A non-numeric time completes every frame.
+                (vt.vt_comp_complete)(self.session, CMTime::invalid());
                 (vt.vt_comp_invalidate)(self.session);
                 (vt.cf_release)(self.session);
             }
             // Balance the `Arc::into_raw(Arc::clone(&state))` handed to
             // `VTCompressionSessionCreate` as the callback refcon.
-            // Invalidate guarantees no further callback invocations, so
-            // the raw pointer (== `Arc::as_ptr(&self.state)`) can be
+            // Every frame is complete and the session gone, so no callback
+            // is left to come: the raw pointer (== `Arc::as_ptr(&self.state)`) can be
             // reclaimed; `self.state` still holds its own reference, so
             // the allocation stays alive until the struct finishes
             // dropping.
@@ -1394,19 +1483,21 @@ impl oxideav_core::Encoder for VtEncoder {
             _ => return Err(Error::invalid("expected Video frame")),
         };
 
-        let pts = vf.pts.unwrap_or(self.pts_counter);
+        let pts = vf
+            .pts
+            .unwrap_or_else(|| frame_time(self.pts_counter, self.frame_duration_us));
         self.pts_counter += 1;
 
         let vt = sys::vtable().map_err(|e| Error::unsupported(format!("videotoolbox: {e}")))?;
 
         let pixel_buf = self.frame_to_pixel_buffer(vt, vf)?;
 
-        let pts_time = CMTime::make(pts, 1_000_000);
+        let pts_time = CMTime::make(pts, TICKS_PER_SECOND);
         // Frame duration from the caller's cadence; nominal 1/30 s when
         // no frame rate is known (the value is a rate-control hint, not
         // part of the bitstream).
         let dur_time = match self.frame_duration_us {
-            Some(us) => CMTime::make(us, 1_000_000),
+            Some(us) => CMTime::make(us, TICKS_PER_SECOND),
             None => CMTime::make(1, 30),
         };
 
@@ -1439,9 +1530,9 @@ impl oxideav_core::Encoder for VtEncoder {
             ));
         }
 
-        // Drain newly produced packets. Frame reordering is disabled at
-        // session-create time, so decode order equals presentation order
-        // and DTS mirrors PTS.
+        // Drain newly produced packets, each labelled with the times of
+        // its own sample: whether the encoder reorders or skips frames is
+        // its decision in the end.
         let mut guard = self
             .state
             .lock()
@@ -1449,15 +1540,9 @@ impl oxideav_core::Encoder for VtEncoder {
         if let Some(e) = guard.error.take() {
             return Err(Error::other(e));
         }
-        while let Some((data, keyframe)) = guard.packets.pop_front() {
-            let mut pkt = Packet::new(0, TimeBase::new(1, 1_000_000), data)
-                .with_pts(pts)
-                .with_dts(pts)
-                .with_keyframe(keyframe);
-            if let Some(dur) = self.frame_duration_us {
-                pkt = pkt.with_duration(dur);
-            }
-            self.output_queue.push_back(pkt);
+        while let Some(encoded) = guard.packets.pop_front() {
+            self.output_queue
+                .push_back(encoded.into_packet(self.frame_duration_us));
         }
 
         Ok(())
@@ -1486,12 +1571,9 @@ impl oxideav_core::Encoder for VtEncoder {
             .state
             .lock()
             .map_err(|_| Error::other("lock poisoned"))?;
-        while let Some((data, keyframe)) = guard.packets.pop_front() {
-            let mut pkt = Packet::new(0, TimeBase::new(1, 1_000_000), data).with_keyframe(keyframe);
-            if let Some(dur) = self.frame_duration_us {
-                pkt = pkt.with_duration(dur);
-            }
-            self.output_queue.push_back(pkt);
+        while let Some(encoded) = guard.packets.pop_front() {
+            self.output_queue
+                .push_back(encoded.into_packet(self.frame_duration_us));
         }
         Ok(())
     }
@@ -1515,6 +1597,34 @@ mod tests {
         parse_keyframe_interval_duration, resolve_expected_frame_rate,
     };
     use oxideav_core::{CodecId, CodecParameters, Rational};
+
+    #[test]
+    fn only_8_bit_420_goes_in_with_its_range() {
+        use super::input_pixel_format;
+        use crate::pixbuf::{FOURCC_420F, FOURCC_420V};
+        use oxideav_core::{ColorSignal, Error, PixelFormat as P};
+        let mut p = CodecParameters::video(CodecId::new("h264"));
+        assert_eq!(input_pixel_format(&p).unwrap(), FOURCC_420V);
+        p.pixel_format = Some(P::YuvJ420P);
+        assert_eq!(input_pixel_format(&p).unwrap(), FOURCC_420F);
+        p.pixel_format = Some(P::Yuv420P);
+        assert_eq!(input_pixel_format(&p).unwrap(), FOURCC_420V);
+        p.color_signal = ColorSignal::from_code_points(1, 1, 1, true);
+        assert_eq!(input_pixel_format(&p).unwrap(), FOURCC_420F);
+        for other in [P::Yuv420P10Le, P::Yuv422P, P::Yuv444P, P::Rgb24] {
+            p.pixel_format = Some(other);
+            assert!(matches!(input_pixel_format(&p), Err(Error::Unsupported(_))));
+        }
+    }
+
+    /// Frames without a time follow the cadence, in the µs the output
+    /// packets count.
+    #[test]
+    fn untimed_frames_follow_the_cadence() {
+        use super::frame_time;
+        assert_eq!(frame_time(3, Some(40_000)), 120_000);
+        assert_eq!(frame_time(3, None), 100_000);
+    }
 
     /// `parse_hardware_mode` maps the documented aliases onto the three
     /// session-specification policies and rejects unknown input.

@@ -64,6 +64,12 @@ the `send_packet` / `send_frame` that caused them, at `flush`, or from
 not latch the session into a permanent error state, and a single still
 VideoToolbox cannot decode is an error rather than zero frames.
 
+A session the system takes away (`kVTInvalidSessionErr`,
+`kVTVideoDecoderMalfunctionErr`, `kVTVideoDecoderRemovedErr`,
+`kVTSessionMalfunctionErr` — sleep, a decoder service restart) is
+replaced. Decoding resumes at the next picture that can start a stream,
+silently when that is the picture that failed, otherwise after one error.
+
 ## Timestamps & packet metadata
 
 * **Decoded frames carry their PTS.** Each submitted access unit rides
@@ -135,9 +141,9 @@ Users who want to force the pure-Rust path globally can pass `--no-hwaccel` to t
 | JPEG (MJPEG) | hardware (4:2:0 + grey scans; others fall back) | hardware | wired (58–73 dB vs the pure-Rust decode) |
 | MPEG-2       | hardware          | — (no VT encoder) | wired (≈ 61 dB PSNR_Y, decode-only) |
 | VP9          | hardware, after the supplemental-decoder request (macOS 11+) | — (no VT encoder) | wired (decode-only, `vpcC` extension atom; bit-exact on the vendored streams) |
-| MPEG-4 Pt 2  | hardware          | — (no VT encoder) | wired (decode-only, VOL→ESDS extension atoms, ≈ 72 dB PSNR_Y) |
+| MPEG-4 Pt 2  | hardware          | — (no VT encoder) | wired (decode-only, no B-VOPs, VOL→ESDS extension atoms, ≈ 72 dB PSNR_Y) |
 | AV1          | hardware (M3+) / VT-internal SW elsewhere | hardware (M3+) | decode wired (av1C extension-atom); encode roadmap |
-| VVC (H.266)  | hardware (M3+, macOS 26+) / VT-internal SW elsewhere | — (no VT VVC compression session yet) | decode wired (Annex-B splitter + vvcC extension-atom) |
+| VVC (H.266)  | hardware (M3+, macOS 26+) / VT-internal SW elsewhere | — (no VT VVC compression session yet) | decode wired (H.264 / HEVC path + vvcC extension-atom) |
 
 ## Supplemental decoders (VP9, AV1)
 
@@ -207,6 +213,14 @@ helpers so both paths have identical input semantics. Property keys are
 those declared in the macOS SDK header
 `VideoToolbox/VTCompressionProperties.h`.
 
+### Encoder input
+
+The encoders take 8-bit 4:2:0 frames (`Yuv420P`, `YuvJ420P`) and say so in
+their registered capabilities, so a pipeline converts other layouts
+first; asked for anything else they return `Unsupported`. Full-range
+frames (`YuvJ420P`, or `color_signal` says so) are handed over as `420f`,
+the others as `420v`.
+
 ### Output labels
 
 A decoder's frames — and `Decoder::output_pixel_format()` — are
@@ -237,6 +251,35 @@ therefore claims 4:2:0 and single-component scans only (`YuvJ420P` /
 1×1) and returns `Unsupported` for everything else, which the pure-Rust
 decoder decodes exactly.
 
+The frames hold the sample values as coded: a full-range stream is
+requested in the full-range flavour of the pixel format (`420f`, `xf20`,
+…). `output_params().color_signal` reports the range and H.273 code points
+the stream signals (H.264 / HEVC VUI, VP9 and AV1 headers).
+
+### Known differences from the pure-Rust decoders
+
+Measured on an M1 Max with macOS 27.2.1. What the video chip decodes
+comes out bit-identical to the pure-Rust decoders: progressive H.264
+(1080p and 4K, with B-pictures), 8-bit and 10-bit HEVC up to 4K, 8-bit
+VP9.
+
+What the chip refuses, VideoToolbox decodes in software of its own,
+without saying so, and that software is not always exact:
+
+* Interlaced H.264 (`frame_mbs_only_flag` 0). In streams that mix frame
+  and field macroblocks (x264, MBAFF), 26 of 60 pictures of one clip
+  differ, and up to 38 of 40 with weighted B-pictures, in few samples but
+  by up to 236. AVFoundation alone gives the same pictures as this bridge.
+  By default the bridge leaves the choice to VideoToolbox, as it does
+  for every other stream. With `options["interlaced"]` set to `hardware`
+  it asks for the chip or nothing for these streams, and answers
+  `Error::Unsupported` when there is none, so that the exact pure-Rust
+  decoder takes over (`options["hardware"]`, when set, wins).
+* MPEG-2 and MPEG-4 Part 2. Every picture differs, by 0.2 on average and
+  58 at most, mostly in the chroma planes; the pure-Rust MPEG-2 decoder
+  stays within 3 of the reference. The bridge still offers both; use
+  `--no-hwaccel` where exact pictures matter.
+
 ### Output description and mid-stream shape changes
 
 Every decoder implements the core output-description contract:
@@ -261,12 +304,12 @@ A shape change re-creates the session where VideoToolbox needs it:
 
 | Codec | Detected from | Re-negotiated |
 |---|---|---|
-| H.264 / HEVC | new SPS (any parameter-set change) | size, chroma format × bit depth (e.g. HEVC Main → Main 10) |
+| H.264 / HEVC / VVC | new SPS (any parameter-set change) | size, chroma format × bit depth (e.g. HEVC Main → Main 10) |
 | JPEG | SOF of each image | size; `YuvJ420P` ⇄ `Gray8` when undeclared |
 | MPEG-2 | sequence header (+ sequence extension) | size |
-| AV1 | new sequence header OBU (`av1C` rebuilt) | size |
-| VP9 | key-frame uncompressed header (`vpcC` rebuilt) | size |
-| MPEG-4 Part 2 / VVC | new VOL / parameter sets (`esds` / `vvcC` rebuilt) | record only — the session keeps the container size |
+| AV1 | new sequence header OBU (`av1C` rebuilt) | size, bit depth, range |
+| VP9 | key-frame uncompressed header (`vpcC` rebuilt) | size, bit depth, range |
+| MPEG-4 Part 2 | new VOL (`esds` rebuilt) | record only — the session keeps the container size |
 | ProRes | — | none |
 
 MPEG-4 Part 2 and ProRes size switches are refused with an error (every
@@ -278,30 +321,50 @@ picture size.
 
 VideoToolbox returns pictures in decode order on the M-series media
 engine (`kVTDecodeFrame_EnableTemporalProcessing` and the asynchronous
-flag only defer the callbacks). The H.264 / HEVC decoders derive every
-picture's order count from its slice header (`nalparse`: H.264 §8.2.1
-for all three `pic_order_cnt_type`s, H.265 §8.3.1) and hold pictures in
+flag only defer the callbacks). The H.264 / HEVC / VVC decoders derive
+every picture's order count from its slice or picture header (read by
+`oxideav-bitstream`, which holds every parser the bridge uses: H.264
+§8.2.1 for all three `pic_order_cnt_type`s, H.265 and H.266 §8.3.1) and
+hold pictures in
 a buffer sorted by order count, releasing them when the stream's reorder
 depth is exceeded (H.264 VUI `max_num_reorder_frames`, else the level's
-`MaxDpbFrames`; H.265 `sps_max_num_reorder_pics`), when the container's
-decode timeline (`dts < pts` seen) proves them due, at a new coded video
-sequence, and in full at `flush`. Known limit: a
-`memory_management_control_operation` equal to 5 is not detected (the
-order-count history resets at IDR pictures only). The intra-only and
-container-framed codecs (JPEG, ProRes, MPEG-2 / MPEG-4 Part 2 as framed
-here, VP9, AV1) are delivered as decoded.
+`MaxDpbFrames`; H.265 `sps_max_num_reorder_pics`; H.266
+`dpb_max_num_reorder_pics`), when the container's
+decode timeline (`dts < pts` seen; only for streams that do not state
+their reorder depth) proves them due, at a new coded video
+sequence, and in full at `flush`. An H.264 picture with
+`memory_management_control_operation` 5 starts a sequence for this
+purpose, like an IDR picture. RASL pictures
+of the CRA picture decoding starts at are passed over (H.265 / H.266
+§8.3.3).
+
+MPEG-2 reference pictures wait for the next reference picture, so
+B-pictures come out ahead of it.
+
+JPEG, ProRes, VP9, AV1 and MPEG-4 Part 2, whose B-VOPs the system decoder
+does not take, are delivered as decoded.
 
 ### Decoder framing details
 
-H.264 / HEVC accept both framings: the `avcC` / `hvcC` configuration
-record (or Annex-B parameter sets) in `CodecParameters::extradata`
-builds the session at construction, in-band parameter sets re-create it
-when they change, and each packet is read as length-prefixed (the
+H.264 / HEVC / VVC accept both framings: the `avcC` / `hvcC` / `vvcC`
+configuration record (or Annex-B parameter sets) in `CodecParameters::extradata`
+builds the session at construction. In-band parameter sets are filed by
+id next to the others, in a store with one slot per id the standards
+allow (a stream cannot make it grow); when they change, the session is
+offered the new
+description and re-created only if it does not accept it. HEVC layers
+above the base one are left out. Each packet is read as length-prefixed (the
 record's `lengthSizeMinusOne + 1`, 4 without a record) or Annex B —
 a length prefix that spells a start code (`00 00 01 xx`) is resolved by
 the record's length size. Packets holding several coded pictures are
 split into access units on the H.264 §7.4.1.2.3 / H.265 §7.4.2.4.4
 boundaries.
+
+An H.264 frame coded as a field pair is two access units, in one packet
+or two. The first field waits for the second and both go in one
+`CMSampleBuffer`, which holds frames: one picture comes back, with the
+time of the first field. A field whose other half never comes is
+submitted alone, when the next picture or `flush` shows it.
 
 Codecs without parameter sets (MJPEG `'jpeg'`, ProRes) share one
 `blob.rs` `BlobDecoder` / `BlobEncoder` driver built on
@@ -315,25 +378,36 @@ Codecs whose elementary stream is not pre-framed get an in-codec
 
 * `FrameSplit::Mpeg2Es` — splits MPEG-2 on the picture start code,
   attaching leading sequence / GOP / extension headers to the first
-  picture.
+  picture. The two field pictures of a frame are put together again, as
+  for H.264.
 * `FrameSplit::Mpeg4PartTwoEs` — splits MPEG-4 Part 2 on VOP start
   codes (`00 00 01 B6`), attaching preceding VOS / VO / VOL / GOV /
   user-data headers to the first VOP.
-* `FrameSplit::VvcEs` — splits VVC (H.266) per H.266 Annex B, opening
-  a new access unit on an AUD / PH repeat or a VCL NAL.
 
 Container-framed codecs (VP9, AV1) use `FrameSplit::Whole` — one
 demuxed `Packet` is one access unit.
 
-For decoders whose VT path requires the configuration record
-out-of-band, the bridge harvests the leading non-VCL configuration
+The system's MPEG-4 Part 2 decoder refuses some streams. On an M1 Max with
+macOS 27.2.1, `VTDecompressionSessionCreate` answered -8969 to one that
+announces the Advanced Simple Profile, which B-VOPs need, and took a
+Simple Profile one. That is reported as `Unsupported`, at construction when the
+container has the headers, so the pure-Rust decoder takes over.
+
+MPEG-4 Part 2 headers held by the container (`esds`
+DecoderSpecificInfo, Matroska CodecPrivate) are used when
+`CodecParameters::extradata` has them. Otherwise, for decoders whose VT
+path requires the configuration record out-of-band, the bridge harvests the leading non-VCL configuration
 prefix from the first packet and supplies it through
 `kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms`: an
-ISO/IEC 14496-1 ESDS blob keyed `"esds"` for MPEG-4 Part 2, an
-`av1C` record for AV1, a `vvcC` record for VVC, and a `vpcC` record
-for VP9 (profile, bit depth, sampling, range and matrix from the key
-frame's header; level from the picture size). A VP9 stream entered on
-an inter frame has no record and reports `Error::Unsupported`. The public `blob`
+ISO/IEC 14496-1 ESDS blob keyed `"esds"` for MPEG-4 Part 2, an `av1C`
+record for AV1, and a `vpcC` record for VP9 (profile, bit depth,
+sampling, range and matrix from the key frame's header; level from the
+picture size). A VP9 stream entered on an inter frame has no record and
+reports `Error::Unsupported`. VVC goes the same way: CoreMedia has no
+"create from parameter sets" for it, so the description gets the
+container's `vvcC` record, or one built from the parameter sets once
+they differ.
+The public `blob`
 module exposes the NAL / OBU walkers and config-record builders these
 paths use.
 

@@ -63,6 +63,8 @@ pub struct CMTime {
 /// whose flags word has bit 0 clear is invalid regardless of its
 /// value/timescale fields.
 pub const K_CM_TIME_FLAGS_VALID: u32 = 1 << 0;
+/// `kCMTimeFlags_HasBeenRounded`.
+pub const K_CM_TIME_FLAGS_ROUNDED: u32 = 1 << 1;
 
 impl CMTime {
     pub fn make(value: i64, timescale: i32) -> Self {
@@ -97,6 +99,16 @@ impl CMTime {
     /// (`kCMTimeFlags_Valid` set).
     pub fn is_valid(&self) -> bool {
         self.flags & K_CM_TIME_FLAGS_VALID != 0
+    }
+
+    /// The time in ticks of `1 / timescale` s, `None` when it is not a
+    /// number (invalid, indefinite) or does not fit.
+    pub fn ticks(&self, timescale: i32) -> Option<i64> {
+        if self.flags & !K_CM_TIME_FLAGS_ROUNDED != K_CM_TIME_FLAGS_VALID || self.timescale <= 0 {
+            return None;
+        }
+        let ticks = i128::from(self.value) * i128::from(timescale) / i128::from(self.timescale);
+        ticks.try_into().ok()
     }
 }
 
@@ -190,6 +202,8 @@ pub const K_CV_PIXEL_FORMAT_420_YPCBCRi8_BI_PLANAR_VIDEO_RANGE: u32 = 0x34323076
 pub const K_CV_PIXEL_FORMAT_420_YPCBCRi8_BI_PLANAR_FULL_RANGE: u32 = 0x34323066; // '420f'
 
 // kCVPixelBufferLockFlags_ReadOnly = 1
+/// Pass the same flags to `CVPixelBufferLockBaseAddress` and to the
+/// matching `CVPixelBufferUnlockBaseAddress`.
 pub const K_CV_PIXEL_BUFFER_LOCK_FLAGS_READ_ONLY: u64 = 1;
 
 /// `VTDecodeFrameFlags` (platform SDK `VideoToolbox/VTErrors.h`):
@@ -214,6 +228,12 @@ pub type FnVTDecompressionSessionCreate = unsafe extern "C" fn(
     output_callback: *const VTDecompressionOutputCallbackRecord,
     decomp_session_out: *mut VTDecompressionSessionRef,
 ) -> OSStatus;
+
+/// `VTDecompressionSessionCanAcceptFormatDescription` → `Boolean`.
+pub type FnVTDecompressionSessionCanAcceptFormatDescription = unsafe extern "C" fn(
+    session: VTDecompressionSessionRef,
+    new_format_desc: CMFormatDescriptionRef,
+) -> u8;
 
 pub type FnVTDecompressionSessionDecodeFrame = unsafe extern "C" fn(
     session: VTDecompressionSessionRef,
@@ -298,6 +318,11 @@ pub type FnCMSampleBufferCreateReady = unsafe extern "C" fn(
 
 pub type FnCMSampleBufferGetDataBuffer =
     unsafe extern "C" fn(sample_buffer: CMSampleBufferRef) -> CMBlockBufferRef;
+
+/// `CMSampleBufferGetPresentationTimeStamp` /
+/// `CMSampleBufferGetDecodeTimeStamp`.
+pub type FnCMSampleBufferGetTimeStamp =
+    unsafe extern "C" fn(sample_buffer: CMSampleBufferRef) -> CMTime;
 
 pub type FnCMBlockBufferCopyDataBytes = unsafe extern "C" fn(
     the_source_buffer: CMBlockBufferRef,
@@ -518,6 +543,7 @@ pub struct Framework {
 pub struct Vtable {
     // VT decode
     pub vt_decomp_create: FnVTDecompressionSessionCreate,
+    pub vt_decomp_can_accept: FnVTDecompressionSessionCanAcceptFormatDescription,
     pub vt_decomp_decode: FnVTDecompressionSessionDecodeFrame,
     pub vt_decomp_finish: FnVTDecompressionSessionFinishDelayedFrames,
     /// `VTDecompressionSessionWaitForAsynchronousFrames` — the barrier
@@ -544,6 +570,8 @@ pub struct Vtable {
     // CM
     pub cm_sample_create_ready: FnCMSampleBufferCreateReady,
     pub cm_sample_get_data_buffer: FnCMSampleBufferGetDataBuffer,
+    pub cm_sample_get_pts: FnCMSampleBufferGetTimeStamp,
+    pub cm_sample_get_dts: FnCMSampleBufferGetTimeStamp,
     pub cm_block_copy_data: FnCMBlockBufferCopyDataBytes,
     pub cm_sample_get_image_buffer: FnCMSampleBufferGetImageBuffer,
     pub cm_block_create_with_mem: FnCMBlockBufferCreateWithMemoryBlock,
@@ -707,6 +735,11 @@ fn load_vtable() -> Result<Vtable, String> {
             "VTDecompressionSessionCreate",
             FnVTDecompressionSessionCreate
         ),
+        vt_decomp_can_accept: sym!(
+            vt,
+            "VTDecompressionSessionCanAcceptFormatDescription",
+            FnVTDecompressionSessionCanAcceptFormatDescription
+        ),
         vt_decomp_decode: sym!(
             vt,
             "VTDecompressionSessionDecodeFrame",
@@ -760,6 +793,16 @@ fn load_vtable() -> Result<Vtable, String> {
             cm,
             "CMSampleBufferGetDataBuffer",
             FnCMSampleBufferGetDataBuffer
+        ),
+        cm_sample_get_pts: sym!(
+            cm,
+            "CMSampleBufferGetPresentationTimeStamp",
+            FnCMSampleBufferGetTimeStamp
+        ),
+        cm_sample_get_dts: sym!(
+            cm,
+            "CMSampleBufferGetDecodeTimeStamp",
+            FnCMSampleBufferGetTimeStamp
         ),
         cm_block_copy_data: sym!(
             cm,
@@ -1081,6 +1124,9 @@ fn open(_path: &str) -> Result<Library, String> {
 /// this host" rather than "the bridge misused the API" — the registry's
 /// software-fallback path wants to treat these as `Unsupported`.
 pub const K_VT_PROPERTY_NOT_SUPPORTED_ERR: OSStatus = -12900;
+/// `codecBadDataErr`, the QuickTime-era status the MPEG-4 Part 2 decoder
+/// answers with when it does not take the stream's headers.
+pub const K_CODEC_BAD_DATA_ERR: OSStatus = -8969;
 pub const K_VT_PARAMETER_ERR: OSStatus = -12902;
 pub const K_VT_PIXEL_TRANSFER_NOT_SUPPORTED_ERR: OSStatus = -12905;
 pub const K_VT_COULD_NOT_FIND_VIDEO_DECODER_ERR: OSStatus = -12906;
@@ -1175,6 +1221,8 @@ pub fn os_status_name(status: OSStatus) -> Option<&'static str> {
         -19510 => "kVTCouldNotFindExtensionErr",
         -19511 => "kVTExtensionConflictErr",
         -19512 => "kVTVideoEncoderAutoWhiteBalanceNotLockedErr",
+        // MacErrors.h
+        -8969 => "codecBadDataErr",
         // CoreMedia/CMBlockBuffer.h
         -12700 => "kCMBlockBufferStructureAllocationFailedErr",
         -12701 => "kCMBlockBufferBlockAllocationFailedErr",
@@ -1232,6 +1280,21 @@ pub fn os_status_name(status: OSStatus) -> Option<&'static str> {
         -6692 => "kCVReturnRetry",
         _ => return None,
     })
+}
+
+/// Whether `status` means the session itself is gone — invalidated by the
+/// system (sleep, a GPU or decoder-service restart), not refused over one
+/// picture. Nothing sent to it afterwards can succeed.
+pub fn is_session_lost(status: OSStatus) -> bool {
+    matches!(
+        os_status_name(status),
+        Some(
+            "kVTInvalidSessionErr"
+                | "kVTVideoDecoderMalfunctionErr"
+                | "kVTVideoDecoderRemovedErr"
+                | "kVTSessionMalfunctionErr"
+        )
+    )
 }
 
 /// Render an `OSStatus` / `CVReturn` for error messages: the numeric
@@ -1562,6 +1625,17 @@ mod tests {
         assert_eq!(inv.epoch, 0);
 
         assert!(CMTime::zero().is_valid());
+
+        assert_eq!(t.ticks(1_000_000), Some(42));
+        assert_eq!(CMTime::make(-3, 25).ticks(1_000_000), Some(-120_000));
+        assert_eq!(CMTime::make(i64::MAX, 1).ticks(1_000_000), None);
+        assert_eq!(inv.ticks(1_000_000), None);
+        // kCMTimeFlags_Indefinite: valid, but not a number.
+        let indefinite = CMTime {
+            flags: K_CM_TIME_FLAGS_VALID | 1 << 4,
+            ..t
+        };
+        assert_eq!(indefinite.ticks(1_000_000), None);
     }
 
     /// The default sample-timing template carries an *invalid* decode

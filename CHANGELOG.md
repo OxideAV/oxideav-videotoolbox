@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `options["interlaced"] = "hardware"`: H.264 streams that allow field coding get a session that requires the video chip, and `Unsupported` when there is none (VideoToolbox's own software gives inexact pictures for them). The default, `any`, leaves the choice to VideoToolbox as before
+
+### Fixed
+
+- The extension-atom dictionaries of a format description (`esds`, `vpcC`, `av1C`, `vvcC`) are created with the CFType callbacks, so the record is found and retained; `av1C` reads the sequence header with `oxideav-bitstream` first; undeclared 10-bit VP9 / AV1 streams are requested and labelled as 10-bit
+- Decoders report the stream's colour signal and return full-range streams as coded
+- A session the system took away is replaced at the next picture decoding can start at
+- Every H.264 / HEVC / VVC parameter set stays available, by id, and a live session is offered the new format description before it is replaced; RASL pictures without their references are passed over
+- MPEG-2 B-pictures come out in display order
+- H.264 pictures after a `memory_management_control_operation` 5 come out in display order
+- H.264 frames coded as two fields are submitted and returned as one frame
+- VVC: display order, length-prefixed samples, the container's `vvcC` record
+- HEVC / VVC: an end of sequence takes effect at the next picture, not at the one it follows
+- MPEG-4 Part 2: use the headers the container holds; a new time code no longer re-creates the session
+- MPEG-4 Part 2 streams the system decoder refuses are reported as `Unsupported`, at construction when the container has the headers
+- MPEG-2 frames coded as two field pictures are submitted and returned as one frame
+- Encoders set `AllowFrameReordering` and `RealTime` as the CFBooleans they are
+- Encoder packets carry the timestamps of their own sample, frames without one follow the cadence
+- Encoders refuse frames that are not 8-bit 4:2:0 and keep the full range of those that are
+- Outstanding callbacks finish before a session is invalidated
+- A bulk Annex-B packet is walked to its end after a picture fails: the first error is returned, later pictures are still decoded
+- A length-prefixed packet whose lengths do not fit its size is `InvalidData` instead of being decoded in part
+
+### Changed
+
+- The H.264 / HEVC / VVC decoders no longer parse anything themselves: framing, `avcC` / `hvcC` / `vvcC` records, parameter sets, slice and picture headers and order counts are read by `oxideav-bitstream` 0.0.6, now the required version, as are the MPEG-2 picture headers and the MPEG-4 Part 2 VOP kind and configuration prefix. The internal `nalparse` module is replaced by `nalfront`, which only drives those parsers
+- Parameter sets are kept in `oxideav_bitstream::nal::ParameterSetStore` (one slot per id the standards allow, a size limit per unit): no stream can make the decoder grow. A parameter set whose id is unreadable or out of range is `InvalidData` and is not kept
+- A packet with several pictures is cut where the stream parser reports the first slice of the next picture (H.264 §7.4.1.2.4 and its H.265 / H.266 counterparts) instead of on one bit of the slice header. A slice whose header the parser cannot read stays with the picture before it
+- HEVC order counts need a slice header `oxideav-bitstream` reads in full; streams with an SCC, multilayer or 3D SPS extension come out in decode order until it does
+
+### Removed
+
+- `decoder::NalCodec::starts_picture` and `starts_access_unit`: picture boundaries come from the stream parser
+
 ## [0.0.9](https://github.com/OxideAV/oxideav-videotoolbox/compare/v0.0.8...v0.0.9) - 2026-12-26
 
 ### Other

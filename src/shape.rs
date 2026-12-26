@@ -21,14 +21,15 @@
 //! [`Decoder::output_params_generation`]: oxideav_core::Decoder::output_params_generation
 //! [`Frame::StreamParams`]: oxideav_core::Frame::StreamParams
 
-use oxideav_core::{CodecId, CodecParameters, PixelFormat};
+use oxideav_core::{CodecId, CodecParameters, ColorSignal, PixelFormat};
 
-/// Geometry and layout of the planes of one delivered picture.
+/// Geometry, layout and colour signal of one delivered picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape {
     pub width: u32,
     pub height: u32,
     pub pixel_format: PixelFormat,
+    pub color: ColorSignal,
 }
 
 /// Output-description bookkeeping (see the module docs).
@@ -60,6 +61,7 @@ impl ShapeTracker {
         width: Option<u32>,
         height: Option<u32>,
         pixel_format: Option<PixelFormat>,
+        color: ColorSignal,
     ) {
         if self.published.is_some() {
             return;
@@ -72,6 +74,7 @@ impl ShapeTracker {
         p.width = width;
         p.height = height;
         p.pixel_format = pixel_format;
+        p.color_signal = color;
         self.predicted = Some(p);
     }
 
@@ -106,6 +109,7 @@ impl ShapeTracker {
                 p.width = Some(s.width);
                 p.height = Some(s.height);
                 p.pixel_format = Some(s.pixel_format);
+                p.color_signal = s.color;
                 Some(p)
             }
             None => self.predicted.clone(),
@@ -126,6 +130,7 @@ mod tests {
             width: w,
             height: h,
             pixel_format: pf,
+            color: ColorSignal::unspecified(),
         }
     }
 
@@ -133,16 +138,26 @@ mod tests {
     fn first_shape_is_silent_changes_are_announced_once() {
         let mut t = ShapeTracker::new(CodecId::new("h264"));
         assert!(t.params().is_none());
-        t.predict(Some(64), Some(48), Some(PixelFormat::Yuv420P));
+        t.predict(
+            Some(64),
+            Some(48),
+            Some(PixelFormat::Yuv420P),
+            ColorSignal::unspecified(),
+        );
         assert_eq!(t.params().unwrap().width, Some(64));
         // A refined prediction before the first frame is not a change.
-        t.predict(Some(200), Some(120), Some(PixelFormat::Yuv420P));
+        t.predict(
+            Some(200),
+            Some(120),
+            Some(PixelFormat::Yuv420P),
+            ColorSignal::unspecified(),
+        );
         assert_eq!(t.params().unwrap().width, Some(200));
         assert!(!t.announce(s(200, 120, PixelFormat::Yuv420P)));
         assert!(!t.announce(s(200, 120, PixelFormat::Yuv420P)));
         assert_eq!(t.generation(), 0);
         // Predictions after the first frame are ignored.
-        t.predict(Some(1), Some(1), None);
+        t.predict(Some(1), Some(1), None, ColorSignal::unspecified());
         assert_eq!(t.params().unwrap().width, Some(200));
 
         assert!(t.announce(s(64, 48, PixelFormat::Yuv420P)));
