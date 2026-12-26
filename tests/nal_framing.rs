@@ -20,6 +20,7 @@
 
 mod common;
 
+use common::sps_ext::{SpsExtension, stream_with_sps_extension};
 use common::*;
 use oxideav_core::{CodecId, CodecParameters, Decoder, Error, PixelFormat, TimeBase};
 use oxideav_videotoolbox::decoder::{
@@ -277,6 +278,60 @@ fn h264_both_framings_decode_every_picture_in_display_order() {
 #[test]
 fn hevc_both_framings_decode_every_picture_in_display_order() {
     run(NalCodec::Hevc);
+}
+
+/// A sequence parameter set with a multilayer, 3D or screen content
+/// coding extension is still read as far as display order needs: the
+/// stream splits into its pictures and they come out in display order,
+/// as they do without the extension. The pictures are those of the
+/// plain fixture (every tool of the extension is off), so the same
+/// reference applies.
+#[test]
+fn hevc_with_sps_extensions_keeps_its_pictures_and_display_order() {
+    let plain = stream(NalCodec::Hevc);
+    for extension in SpsExtension::ALL {
+        let tag = format!("hevc/{extension:?}");
+        let s = Stream {
+            codec: NalCodec::Hevc,
+            annex_b: stream_with_sps_extension(&plain.annex_b, extension),
+            reference: plain.reference.clone(),
+        };
+        assert_ne!(s.annex_b, plain.annex_b, "{tag}: the SPS was rewritten");
+        // Without the framework: picture boundaries, size and layout.
+        let units = access_units(&s);
+        assert_eq!(units.len(), PICTURES, "{tag}: access-unit split");
+        let ps = ParamSets::from_extradata(NalCodec::Hevc, &s.annex_b).expect("parameter sets");
+        assert_eq!(
+            oxideav_videotoolbox::decoder::sps_output_size(NalCodec::Hevc, &ps.sets[1][0]),
+            Some((W, H)),
+            "{tag}: picture size from the general SPS syntax"
+        );
+
+        if !vt_available() {
+            eprintln!("oxideav-videotoolbox: framework unavailable, skipping {tag} decode");
+            continue;
+        }
+        let tb = TimeBase::new(1, 25);
+        for (framing, packets) in [
+            ("per-AU", packets(units.clone(), None, tb)),
+            ("whole", packets(vec![s.annex_b.clone()], None, tb)),
+        ] {
+            let tag = format!("{tag}/{framing}");
+            let Some(mut dec) = make(NalCodec::Hevc, &params(NalCodec::Hevc, Vec::new(), false))
+            else {
+                return;
+            };
+            match decode_all(dec.as_mut(), &packets) {
+                Ok(got) => check(&s, &got, dec.output_pixel_format(), &tag),
+                // The host's decoder may decline the extension itself;
+                // that is its call, typed for the registry to fall back.
+                Err(Error::Unsupported(e)) => {
+                    eprintln!("{tag}: VideoToolbox declines the stream ({e}); skipping")
+                }
+                Err(e) => panic!("{tag}: {e}"),
+            }
+        }
+    }
 }
 
 /// A declared layout VideoToolbox cannot deliver is refused at

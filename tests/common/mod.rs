@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 pub mod shape;
+pub mod sps_ext;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

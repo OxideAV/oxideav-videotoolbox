@@ -19,11 +19,12 @@ categories = ["multimedia::encoding", "multimedia::video", "hardware-support"]
 oxideav-core = { version = "0.1", optional = true }
 # The stream syntax the decoders need: framing, configuration records,
 # parameter sets (and the bounded store that keeps them), slice and
-# picture headers, order counts, MPEG-2 / MPEG-4 Part 2 / VP9 / AV1
-# headers. Hardware bridges take their bitstream facts from this crate,
-# never from a codec crate; the H.264 / HEVC / VVC decoders carry no
-# parser of their own.
-oxideav-bitstream = { version = "0.0.6", optional = true }
+# picture headers, order counts, access unit boundaries, MPEG-2 /
+# MPEG-4 Part 2 picture splitting, JPEG frame headers, VP9 / AV1 headers
+# and configuration records. Hardware bridges take their bitstream facts
+# from this crate, never from a codec crate; this crate carries no
+# parser of its own.
+oxideav-bitstream = { version = "0.0.7", optional = true }
 
 # `dlsym` (the runtime loader) is pulled on macOS + iOS targets — every
 # non-Apple-platform build ships a stub `register()` that's a no-op (the

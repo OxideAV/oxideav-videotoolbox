@@ -22,7 +22,10 @@
 //!   `lengthSizeMinusOne + 1` (4 when no record was seen). A packet that
 //!   carries several coded pictures is cut where the stream parser
 //!   reports the first slice of the next picture (H.264 §7.4.1.2.4,
-//!   H.265 §7.4.2.4.5, H.266 §7.4.2.4.4). Each access unit is re-framed
+//!   H.265 §7.4.2.4.5, H.266 §7.4.2.4.4), and for a slice it cannot
+//!   read — no parameter sets for it — where the slice's own first
+//!   syntax element says a picture starts. A length-prefixed sample cut
+//!   short keeps the NAL units that arrived whole. Each access unit is re-framed
 //!   with 4-byte lengths and handed to VideoToolbox as one
 //!   `CMSampleBuffer`. The two access units of an H.264 frame coded as a
 //!   field pair share one: a sample buffer holds frames, and one image
@@ -32,14 +35,18 @@
 //!   (measured: `kVTDecodeFrame_EnableTemporalProcessing` defers the
 //!   callbacks but never re-orders them). Each access unit is submitted
 //!   with a sequence stamp, its picture order count comes from the
-//!   stream parser ([`crate::nalfront`]), and decoded pictures wait in a
+//!   stream parser (`crate::nalfront`), and decoded pictures wait in a
 //!   buffer sorted by order count until the stream's reorder depth is
 //!   exceeded, the container's decode timeline (`dts`) proves they are
 //!   due, a new coded video sequence starts, or `flush` — the
 //!   `VTDecompressionSessionWaitForAsynchronousFrames` barrier — drains
 //!   everything.
 //! * **Syntax.** Every bit of stream syntax these decoders need is read
-//!   by `oxideav-bitstream`; they hold no parser of their own.
+//!   by `oxideav-bitstream`; they hold no parser of their own. HEVC
+//!   sequences whose parameter sets carry a multilayer, 3D or screen
+//!   content coding extension are read as far as display order and the
+//!   stream description need (the general syntax and the head of each
+//!   slice header); whether the pictures decode is VideoToolbox's call.
 //! * **Labels.** The output label is negotiated once (see
 //!   [`crate::pixbuf`]): the container's declared pixel format when
 //!   VideoToolbox can emit it, otherwise the layout the SPS describes

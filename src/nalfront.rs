@@ -9,17 +9,20 @@
 //! code itself. This module drives the shared parsers:
 //!
 //! * framing — `h264::stream::nal_units` for Annex B,
-//!   `nal::split_length_prefixed` for length-prefixed samples;
+//!   `nal::walk_length_prefixed` for length-prefixed samples;
 //! * configuration records — `h264::avcc`, `hevc::hvcc`, `h266::vvcc`;
 //! * pictures — the stream parsers (`H264Parser`, `HevcParser`,
 //!   `VvcParser`) report each NAL unit and the first slice of each
 //!   picture; the order count comes from `h264::poc` (types 0 / 1 / 2,
 //!   `memory_management_control_operation` 5 included), `hevc::dpb`
 //!   (`NoRaslOutputFlag`, RASL pictures to pass over) and `h266::poc`;
+//!   a slice the parser cannot read (its parameter sets are missing or
+//!   refused) still opens its picture where `nal::NalCodec::starts_picture`
+//!   says so;
 //! * stream description — size after cropping, sample layout, colour
 //!   signal and reorder depth from the parsed sequence parameter sets.
 
-use oxideav_bitstream::nal::{NalCodec as Syntax, ParameterSetKind, split_length_prefixed};
+use oxideav_bitstream::nal::{NalCodec as Syntax, ParameterSetKind, walk_length_prefixed};
 use oxideav_bitstream::{BitstreamError, h264, h266, hevc};
 use oxideav_core::{ColorSignal, PixelFormat};
 
@@ -60,6 +63,31 @@ impl NalCodec {
         self.syntax().is_vcl(nal_type)
     }
 
+    /// `true` when `nal` (header included) opens a coded picture, by its
+    /// own first syntax element: an H.264 slice with `first_mb_in_slice`
+    /// 0 (§7.3.3), an H.265 slice segment with
+    /// `first_slice_segment_in_pic_flag` set (§7.3.6.1), an H.266
+    /// picture header unit or a slice that carries its picture header
+    /// (§7.3.7). `false` for every other unit.
+    pub fn starts_picture(self, nal: &[u8]) -> bool {
+        self.syntax().starts_picture(nal)
+    }
+
+    /// `true` for the non-VCL NAL unit types that may only precede the
+    /// first VCL NAL unit of an access unit, in the base layer (H.264
+    /// §7.4.1.2.3, H.265 §7.4.2.4.4, H.266 §7.4.2.4.3).
+    pub fn starts_access_unit(self, nal_type: u8) -> bool {
+        // The header of a base-layer unit of that type, for the test
+        // that reads units.
+        let header = match self {
+            NalCodec::H264 => [nal_type & 0x1F, 0],
+            NalCodec::Hevc => [(nal_type & 0x3F) << 1, 1],
+            NalCodec::Vvc => [0, (nal_type & 0x1F) << 3 | 1],
+        };
+        let syntax = self.syntax();
+        syntax.starts_access_unit(&header[..syntax.header_len()])
+    }
+
     /// The parameter-set kind of a NAL unit, if it is one.
     pub(crate) fn parameter_set_kind(self, nal: &[u8]) -> Option<ParameterSetKind> {
         let syntax = self.syntax();
@@ -96,19 +124,29 @@ pub fn starts_with_start_code(buf: &[u8]) -> bool {
 /// 256–511 bytes), so when a configuration record declared the sample
 /// length size the length-prefixed reading wins whenever it consumes
 /// the packet exactly; without a record a start code means Annex B and
-/// anything else is read with 4-byte lengths. A packet whose lengths do
-/// not add up to its size yields nothing.
+/// anything else is read with 4-byte lengths. A sample cut short keeps
+/// the NAL units that arrived whole: the walk ends at the first length
+/// that overruns the packet.
 #[doc(hidden)]
 pub fn packet_nals(buf: &[u8], length_size: Option<usize>) -> Vec<&[u8]> {
     let prefixed = |size: usize| {
-        let mut nals = split_length_prefixed(buf, size).ok()?;
-        nals.retain(|nal| !nal.is_empty());
-        (!nals.is_empty()).then_some(nals)
+        let mut walk = walk_length_prefixed(buf, size);
+        walk.nals.retain(|nal| !nal.is_empty());
+        (walk.is_complete(), walk.nals)
     };
     match length_size {
-        Some(size) => prefixed(size).unwrap_or_else(|| annex_b_nals(buf)),
+        Some(size) => {
+            let (complete, nals) = prefixed(size);
+            if complete && !nals.is_empty() {
+                return nals;
+            }
+            // In-band Annex B data under a declared length size, or a
+            // sample cut short.
+            let annex_b = annex_b_nals(buf);
+            if annex_b.is_empty() { nals } else { annex_b }
+        }
         None if starts_with_start_code(buf) => annex_b_nals(buf),
-        None => prefixed(4).unwrap_or_default(),
+        None => prefixed(4).1,
     }
 }
 
@@ -247,7 +285,9 @@ pub(crate) fn sps_facts(codec: NalCodec, nal: &[u8]) -> Result<SpsFacts, Bitstre
             }
         }
         NalCodec::Hevc => {
-            let s = hevc::parse_sps_nal(nal)?;
+            // The general syntax: a set with a multilayer, 3D or screen
+            // content extension describes its pictures all the same.
+            let s = hevc::parse_sps_nal_general(nal)?;
             SpsFacts {
                 label: layout_label(
                     s.chroma_format_idc.into(),
@@ -436,7 +476,9 @@ impl Front {
                 poc: h264::poc::PocState::new(),
             },
             NalCodec::Hevc => State::Hevc {
-                parser: Box::default(),
+                // Sequences with SCC / multilayer / 3D extensions too:
+                // the head of their slice headers has the order count.
+                parser: Box::new(hevc::stream::HevcParser::new().with_extension_sequences(true)),
                 dpb: hevc::dpb::HevcDpb::new(),
             },
             NalCodec::Vvc => State::Vvc {
@@ -660,7 +702,9 @@ impl Front {
 ///
 /// A picture ends where the stream parser reports the first slice of the
 /// next one, or a NAL unit that can only precede a picture. A VCL unit
-/// whose header the parser cannot read stays with the picture before it.
+/// whose header the parser cannot read (no parameter sets for it) opens
+/// a picture when its own first syntax element says so
+/// (`nal::NalCodec::starts_picture`).
 pub(crate) struct Units<'a> {
     nals: std::vec::IntoIter<&'a [u8]>,
     /// The NAL unit that ended the last unit: the first of the next.
@@ -695,7 +739,8 @@ impl<'a> Units<'a> {
             let opens_a_picture = match &seen {
                 Seen::Set | Seen::Start => true,
                 Seen::Vcl(Some(slice)) => slice.first_of_picture(),
-                Seen::Vcl(None) | Seen::Other => false,
+                Seen::Vcl(None) => front.codec.syntax().starts_picture(nal),
+                Seen::Other => false,
             };
             if unit.picture.is_some() && opens_a_picture {
                 self.ahead = Some((nal, seen));
@@ -731,8 +776,14 @@ pub fn split_access_units<'a>(codec: NalCodec, nals: &[&'a [u8]]) -> Vec<Vec<&'a
         .collect()
 }
 
+/// HEVC sequence parameter sets with an extension, for the tests.
+#[cfg(test)]
+#[path = "../tests/common/sps_ext.rs"]
+mod sps_ext;
+
 #[cfg(test)]
 mod tests {
+    use super::sps_ext::{SpsExtension, stream_with_sps_extension};
     use super::*;
 
     const H264: &[u8] = include_bytes!(concat!(
@@ -795,6 +846,79 @@ mod tests {
         }
     }
 
+    /// A sequence whose SPS carries a multilayer, 3D or screen content
+    /// coding extension has the pictures, order counts and description
+    /// of the same sequence without it.
+    #[test]
+    fn hevc_sps_extensions_keep_pictures_and_order_counts() {
+        let plain = pictures(NalCodec::Hevc, HEVC);
+        for extension in SpsExtension::ALL {
+            let stream = stream_with_sps_extension(HEVC, extension);
+            let nals = annex_b_nals(&stream);
+            assert_eq!(
+                split_access_units(NalCodec::Hevc, &nals).len(),
+                12,
+                "{extension:?}"
+            );
+            assert_eq!(pictures(NalCodec::Hevc, &stream), plain, "{extension:?}");
+            let ps = ParamSets::from_extradata(NalCodec::Hevc, &stream).expect("in-band sets");
+            assert_eq!(
+                sps_facts(NalCodec::Hevc, &ps.sets[1][0]).ok(),
+                sps_facts(NalCodec::Hevc, annex_b_nals(HEVC)[1]).ok(),
+                "{extension:?}"
+            );
+            assert!(sps_facts(NalCodec::Hevc, &ps.sets[1][0]).is_ok());
+        }
+    }
+
+    /// Pictures whose slice headers cannot be read (their parameter
+    /// sets never came) are still told apart, by the first bit of each
+    /// slice; only their order is unknown.
+    #[test]
+    fn pictures_without_parameter_sets_are_told_apart() {
+        for (codec, stream) in [(NalCodec::H264, H264), (NalCodec::Hevc, HEVC)] {
+            let mut nals = annex_b_nals(stream);
+            nals.retain(|nal| codec.parameter_set_kind(nal).is_none());
+            let mut front = Front::new(codec);
+            let mut units = Units::new(nals);
+            let found: Vec<PictureStart> = std::iter::from_fn(|| units.next(&mut front, false))
+                .filter_map(|unit| unit.picture)
+                .collect();
+            assert_eq!(found.len(), 12, "{codec:?}");
+            assert!(found.iter().all(|p| p.order.is_none()), "{codec:?}");
+            assert!(found[0].random_access, "{codec:?}");
+        }
+    }
+
+    /// The tests of earlier releases, kept on `NalCodec`.
+    #[test]
+    fn picture_and_access_unit_starts_by_nal_unit() {
+        assert!(NalCodec::H264.starts_picture(&[0x65, 0x88]));
+        assert!(!NalCodec::H264.starts_picture(&[0x65, 0x48]));
+        assert!(!NalCodec::H264.starts_picture(&[0x65]));
+        assert!(NalCodec::Hevc.starts_picture(&[19 << 1, 1, 0x80]));
+        assert!(!NalCodec::Hevc.starts_picture(&[19 << 1, 1, 0x40]));
+        assert!(NalCodec::Vvc.starts_picture(&[0, 19 << 3 | 1]));
+        for t in [6, 7, 8, 9, 14, 18] {
+            assert!(NalCodec::H264.starts_access_unit(t), "{t}");
+        }
+        for t in [1, 5, 10, 12, 19] {
+            assert!(!NalCodec::H264.starts_access_unit(t), "{t}");
+        }
+        for t in [32, 33, 34, 35, 39, 41, 44] {
+            assert!(NalCodec::Hevc.starts_access_unit(t), "{t}");
+        }
+        for t in [1, 19, 36, 38, 40] {
+            assert!(!NalCodec::Hevc.starts_access_unit(t), "{t}");
+        }
+        for t in [12, 14, 15, 16, 17, 19, 20, 23] {
+            assert!(NalCodec::Vvc.starts_access_unit(t), "{t}");
+        }
+        for t in [0, 7, 18, 21, 24] {
+            assert!(!NalCodec::Vvc.starts_access_unit(t), "{t}");
+        }
+    }
+
     /// One access unit a packet gives the same answers as the whole
     /// stream in one.
     #[test]
@@ -854,9 +978,13 @@ mod tests {
             packet_nals(&[0, 2, 0xAA, 0xBB, 0, 1, 0xCC], Some(2)).len(),
             2
         );
-        // A length that overruns the packet: nothing is made up.
+        // A length that overruns the packet (a sample cut short): the
+        // units that arrived whole are kept, nothing is made up.
         lp.extend_from_slice(&[0, 0, 0, 9, 1, 2]);
-        assert!(packet_nals(&lp, None).is_empty());
+        assert_eq!(packet_nals(&lp, None), vec![sps, pps]);
+        assert_eq!(packet_nals(&lp, Some(4)), vec![sps, pps]);
+        assert!(packet_nals(&[0, 0, 0, 9, 1, 2], None).is_empty());
+        assert!(packet_nals(&[0, 0, 0, 9, 1, 2], Some(4)).is_empty());
 
         // A 290-byte sample: its length prefix 00 00 01 22 looks like a
         // start code, yet with a known length size it is read as one NAL.
