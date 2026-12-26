@@ -31,8 +31,10 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
+use oxideav_bitstream::av1::{self, av1c::Av1CodecConfigurationRecord};
 use oxideav_bitstream::mpeg2::{self, Mpeg2Picture};
-use oxideav_bitstream::mpeg4part2;
+use oxideav_bitstream::nal::{NalCodec as Syntax, access_unit_ranges};
+use oxideav_bitstream::{jpeg, mpeg4part2};
 use oxideav_core::{
     CodecId, CodecParameters, ColorRange, ColorSignal, Decoder, Encoder, Error, Frame, Packet,
     PixelFormat, Result, VideoFrame,
@@ -45,7 +47,7 @@ use crate::encoder::{
     parse_keyframe_interval_duration, resolve_expected_frame_rate, vt_decode_error, vt_error,
     vt_session_error,
 };
-use crate::nalfront::layout_label;
+use crate::nalfront::{annex_b_nals, layout_label};
 use crate::pixbuf;
 use crate::shape::{Shape, ShapeTracker};
 use crate::sys::{
@@ -155,86 +157,43 @@ unsafe extern "C" fn dec_callback(
     }
 }
 
-/// Pixel layout a baseline / progressive JPEG frame decodes to, read
-/// from its SOF segment (T.81 §B.2.2): one component → `Gray8`; three
-/// components → the full-range `YuvJ4xxP` label of the luma sampling
-/// factors relative to the chroma ones (`Yuv411P` for H=4, 4:4:0 is
-/// reported as `YuvJ444P` like the pure-Rust decoder does). `None` for
-/// anything VideoToolbox cannot deliver truthfully: precisions other
-/// than 8, four-component (CMYK / YCCK) scans, lossless / hierarchical
-/// processes, or a stream with no SOF.
+/// Pixel layout a baseline / progressive JPEG frame decodes to, from
+/// its frame header (T.81 §B.2.2, read with `oxideav-bitstream`): one
+/// component → `Gray8`; three components → the full-range `YuvJ4xxP`
+/// label of the ratio between the luma and the chroma sampling factors
+/// (`Yuv411P` for 4:1:1; 4:4:0 is reported as `YuvJ444P` like the
+/// pure-Rust decoder does). It is the ratio that counts: `2x2, 1x2,
+/// 1x2` is 4:2:2 like `2x1, 1x1, 1x1`. `None` for anything VideoToolbox
+/// cannot deliver truthfully: precisions other than 8, four-component
+/// (CMYK / YCCK) scans, lossless / hierarchical processes, or a stream
+/// with no frame header.
 #[doc(hidden)]
 pub fn jpeg_sof_label(data: &[u8]) -> Option<PixelFormat> {
-    let seg = jpeg_sof_segment(data)?;
-    if seg.len() < 6 {
+    let frame = jpeg_frame_header(data)?;
+    if frame.precision != 8 {
         return None;
     }
-    let precision = seg[0];
-    let nf = seg[5] as usize;
-    if precision != 8 || seg.len() < 6 + 3 * nf {
-        return None;
-    }
-    let comps: Vec<(u8, u8)> = (0..nf)
-        .map(|i| (seg[6 + 3 * i + 1] >> 4, seg[6 + 3 * i + 1] & 0x0F))
-        .collect();
-    match nf {
+    match frame.components.len() {
         1 => Some(PixelFormat::Gray8),
-        3 => {
-            let (h0, v0) = comps[0];
-            let chroma_full = comps[1..].iter().all(|&(h, v)| h == 1 && v == 1);
-            match (h0, v0) {
-                _ if comps.iter().all(|&c| c == comps[0]) => Some(PixelFormat::YuvJ444P),
-                (2, 2) if chroma_full => Some(PixelFormat::YuvJ420P),
-                (2, 1) if chroma_full => Some(PixelFormat::YuvJ422P),
-                (4, 1) if chroma_full => Some(PixelFormat::Yuv411P),
-                (1, 2) if chroma_full => Some(PixelFormat::YuvJ444P),
-                _ => None,
-            }
-        }
+        3 => match frame.chroma_subsampling()? {
+            (1, 1) | (1, 2) => Some(PixelFormat::YuvJ444P),
+            (2, 2) => Some(PixelFormat::YuvJ420P),
+            (2, 1) => Some(PixelFormat::YuvJ422P),
+            (4, 1) => Some(PixelFormat::Yuv411P),
+            _ => None,
+        },
         _ => None,
     }
 }
 
-/// Body (after the length field) of the first SOF segment of a JPEG
-/// image when it is one of the DCT processes VideoToolbox decodes
-/// (SOF0-2 Huffman, SOF9-10 arithmetic); `None` for lossless /
-/// hierarchical / differential SOFs, a scan before any SOF, or no SOI.
-fn jpeg_sof_segment(data: &[u8]) -> Option<&[u8]> {
-    let mut pos = 2usize; // past SOI
-    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
-        return None;
-    }
-    while pos + 4 <= data.len() {
-        if data[pos] != 0xFF {
-            pos += 1;
-            continue;
-        }
-        let marker = data[pos + 1];
-        if marker == 0xFF {
-            pos += 1;
-            continue;
-        }
-        // Stand-alone markers (RSTn, SOI, EOI, TEM) have no length.
-        if matches!(marker, 0x01 | 0xD0..=0xD9) {
-            pos += 2;
-            continue;
-        }
-        let len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
-        if len < 2 {
-            return None;
-        }
-        let seg = &data[pos + 4..data.len().min(pos + 2 + len)];
-        match marker {
-            0xC0 | 0xC1 | 0xC2 | 0xC9 | 0xCA => return Some(seg),
-            // Lossless / hierarchical / differential SOFs: not decodable here.
-            0xC3 | 0xC5..=0xC7 | 0xCB | 0xCD..=0xCF => return None,
-            // Scan data follows; a SOF must precede the first SOS.
-            0xDA => return None,
-            _ => {}
-        }
-        pos += 2 + len;
-    }
-    None
+/// Frame header of a JPEG image when it is one of the DCT processes
+/// VideoToolbox decodes (SOF0-2 Huffman, SOF9-10 arithmetic); `None`
+/// for lossless / hierarchical / differential frames, a scan before any
+/// frame header, or data that is not a JPEG image.
+fn jpeg_frame_header(data: &[u8]) -> Option<jpeg::JpegFrameHeader> {
+    let frame = jpeg::find_frame_header(data).ok()??;
+    let dct = !frame.is_differential() && (frame.is_sequential_dct() || frame.is_progressive());
+    dct.then_some(frame)
 }
 
 // ─────────────────────────── Frame splitting ─────────────────────────────────
@@ -273,93 +232,6 @@ pub enum FrameSplit {
     Av1Whole,
 }
 
-/// Split an MPEG-2 elementary-stream buffer into per-picture access units.
-///
-/// MPEG-2 start codes are `00 00 01 xx`. The picture start code is
-/// `00 00 01 00`. Each access unit is one picture with the headers that
-/// precede it: a sequence header (`b3`, with its extensions) or GOP
-/// header (`b8`) between two pictures opens the unit of the *following*
-/// picture (ISO/IEC 13818-2 §6.2.1), and everything before the first
-/// picture rides on the first unit. VideoToolbox accepts a
-/// sequence-header-prefixed picture as a complete MPEG-2 access unit,
-/// and a new sequence header is how a mid-stream size change arrives.
-fn split_mpeg2_access_units(buf: &[u8]) -> Vec<&[u8]> {
-    split_es_access_units(buf, |c| c == 0x00, |c| matches!(c, 0xB3 | 0xB8))
-}
-
-/// Split an MPEG-4 Part 2 elementary-stream buffer into per-VOP access units.
-///
-/// Per ISO/IEC 14496-2, start codes are `00 00 01 xx` and the VOP (Video
-/// Object Plane) start code is `xx = B6`. The configuration headers that
-/// open the unit of the VOP they precede (between two VOPs as well as
-/// before the first):
-///
-/// * `B0` Visual Object Sequence (VOS) start
-/// * `B5` Visual Object start
-/// * `00..1F` Video Object start (VO)
-/// * `20..2F` Video Object Layer start (VOL) — carries width/height/profile
-/// * `B3` Group of VOP (GOV) start
-///
-/// User data (`B2`) follows the header it belongs to and rides along.
-/// VideoToolbox needs the VOL (or an equivalent extradata blob) to size
-/// the decoder, exactly as `split_mpeg2_access_units` carries sequence
-/// headers.
-fn split_mpeg4_part_two_access_units(buf: &[u8]) -> Vec<&[u8]> {
-    split_es_access_units(
-        buf,
-        |c| c == 0xB6,
-        |c| matches!(c, 0xB0 | 0xB5 | 0xB3 | 0x00..=0x2F),
-    )
-}
-
-/// Per-picture access units of a start-code elementary stream: a unit
-/// starts at a picture start code (`is_picture`), or earlier at the first
-/// configuration header (`is_header`) since the previous picture; the
-/// first unit starts at offset 0. A buffer with no picture start code is
-/// handed over whole.
-fn split_es_access_units(
-    buf: &[u8],
-    is_picture: impl Fn(u8) -> bool,
-    is_header: impl Fn(u8) -> bool,
-) -> Vec<&[u8]> {
-    let mut starts: Vec<usize> = Vec::new();
-    let mut header_since_picture: Option<usize> = None;
-    let mut i = 0usize;
-    while i + 4 <= buf.len() {
-        if buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1 {
-            let code = buf[i + 3];
-            if is_picture(code) {
-                starts.push(if starts.is_empty() {
-                    0
-                } else {
-                    header_since_picture.unwrap_or(i)
-                });
-                header_since_picture = None;
-            } else if is_header(code) && !starts.is_empty() && header_since_picture.is_none() {
-                header_since_picture = Some(i);
-            }
-            i += 4;
-        } else {
-            i += 1;
-        }
-    }
-    if starts.is_empty() {
-        return if buf.is_empty() {
-            Vec::new()
-        } else {
-            vec![buf]
-        };
-    }
-    starts
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, &start)| {
-            let end = starts.get(idx + 1).copied().unwrap_or(buf.len());
-            (end > start).then(|| &buf[start..end])
-        })
-        .collect()
-}
-
 /// Extract the MPEG-4 Part 2 configuration prefix (VOS / Visual Object / VO /
 /// VOL / optionally GOV / user-data) from the leading bytes of an elementary
 /// stream — everything up to (but not including) the first VOP start code
@@ -375,14 +247,7 @@ fn split_es_access_units(
 /// included in the same prefix and ride along.
 #[doc(hidden)]
 pub fn extract_mpeg4_part_two_vol(buf: &[u8]) -> Option<&[u8]> {
-    let mut i = 0usize;
-    while i + 4 <= buf.len() {
-        if buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1 && buf[i + 3] == 0xB6 {
-            return if i == 0 { None } else { Some(&buf[..i]) };
-        }
-        i += 1;
-    }
-    None
+    mpeg4part2::headers_before_first_vop(buf)
 }
 
 /// Append a 4-byte BER length (always 4-byte form so the resulting blob is a
@@ -467,90 +332,6 @@ pub fn build_mpeg4_part_two_esds(vol: &[u8]) -> Vec<u8> {
 
 // ─────────────────────────── AV1 av1C helpers ────────────────────────────────
 
-/// `OBU_SEQUENCE_HEADER` — AV1 spec §6.2.2 obu_type = 1.
-pub(crate) const AV1_OBU_SEQUENCE_HEADER: u8 = 1;
-
-/// Read a uleb128-encoded value from `buf[off..]`, returning
-/// `(value, bytes_consumed)`. The AV1 low-overhead bitstream format uses
-/// uleb128 for `obu_size` (per AV1 spec §4.10.5 / §5.3.1). Returns `None`
-/// if the buffer ends mid-value or the encoded value would overflow 32
-/// bits (the spec caps obu_size at 32 bits, see §4.10.5).
-fn read_uleb128(buf: &[u8], off: usize) -> Option<(u32, usize)> {
-    let mut value: u64 = 0;
-    let mut shift: u32 = 0;
-    let mut i = off;
-    // Maximum of 8 continuation bytes (each carrying 7 value bits) covers
-    // 56 bits; we additionally bound the final value at u32 because the
-    // AV1 spec caps obu_size at 2^32 - 1.
-    for _ in 0..8 {
-        if i >= buf.len() {
-            return None;
-        }
-        let b = buf[i];
-        i += 1;
-        value |= ((b & 0x7F) as u64) << shift;
-        if value > u32::MAX as u64 {
-            return None;
-        }
-        if (b & 0x80) == 0 {
-            return Some((value as u32, i - off));
-        }
-        shift += 7;
-    }
-    None
-}
-
-/// Locate the first OBU of type `target_obu_type` in `buf` (the bytes of
-/// one AV1 low-overhead-bitstream temporal unit, per spec §5.2). Returns
-/// the slice covering the full OBU (header byte(s) + uleb128 size field +
-/// payload), or `None` if no matching OBU is found or the buffer is
-/// malformed.
-///
-/// AV1's low-overhead bitstream format (the shape produced by IVF /
-/// Matroska / MP4 demuxers, per the AV1 ISOBMFF binding spec §2.4) sets
-/// `obu_has_size_field = 1` on every OBU. The OBU layout per spec §5.3.2
-/// is therefore: 1-byte header, optional 1-byte extension header (when
-/// `obu_extension_flag = 1`), uleb128 `obu_size`, then `obu_size` payload
-/// bytes.
-fn find_av1_obu(buf: &[u8], target_obu_type: u8) -> Option<&[u8]> {
-    let mut i = 0usize;
-    while i < buf.len() {
-        let header = buf[i];
-        // obu_forbidden_bit must be 0 (AV1 spec §6.2.2). If not, the buffer
-        // is not a valid OBU stream — bail out.
-        if (header & 0x80) != 0 {
-            return None;
-        }
-        let obu_type = (header >> 3) & 0x0F;
-        let extension_flag = (header & 0x04) != 0;
-        let has_size_field = (header & 0x02) != 0;
-        // Low-overhead bitstream requires has_size_field = 1 (spec §5.2).
-        // Without it we can't walk the buffer safely; the round-8 path
-        // (no extension atom) takes over.
-        if !has_size_field {
-            return None;
-        }
-        let mut cursor = i + 1;
-        if extension_flag {
-            if cursor >= buf.len() {
-                return None;
-            }
-            cursor += 1;
-        }
-        let (obu_size, consumed) = read_uleb128(buf, cursor)?;
-        cursor += consumed;
-        let payload_end = cursor.checked_add(obu_size as usize)?;
-        if payload_end > buf.len() {
-            return None;
-        }
-        if obu_type == target_obu_type {
-            return Some(&buf[i..payload_end]);
-        }
-        i = payload_end;
-    }
-    None
-}
-
 /// Extract the AV1 Sequence Header OBU (full bytes including the 1-or-2
 /// byte header, uleb128 size field, and payload) from `buf`, which is the
 /// bytes of an AV1 low-overhead-bitstream temporal unit.
@@ -563,9 +344,10 @@ fn find_av1_obu(buf: &[u8], target_obu_type: u8) -> Option<&[u8]> {
 ///
 /// Returns `None` if no Sequence Header OBU is present in `buf`, or if the
 /// OBU framing is invalid (forbidden-bit set, `obu_has_size_field = 0`,
-/// truncated uleb128, payload exceeds buffer).
+/// truncated uleb128, payload exceeds buffer). The walk is
+/// `oxideav_bitstream::av1::find_sequence_header_obu`.
 pub fn extract_av1_sequence_header_obu(buf: &[u8]) -> Option<&[u8]> {
-    find_av1_obu(buf, AV1_OBU_SEQUENCE_HEADER)
+    Some(av1::find_sequence_header_obu(buf).ok()??.obu)
 }
 
 /// Parsed subset of the AV1 Sequence Header OBU fields needed for
@@ -591,21 +373,20 @@ pub struct Av1SeqHeaderFields {
 }
 
 impl Av1SeqHeaderFields {
-    /// The fields of a sequence header `oxideav-bitstream` parsed. Not a
-    /// public conversion: the parser's records stay out of this crate's
-    /// API.
-    fn of_sequence_header(s: &oxideav_bitstream::av1::Av1SequenceHeader) -> Self {
-        let c = &s.color_config;
+    /// The fields of a record `oxideav-bitstream` derived from a
+    /// sequence header. Not a public conversion: the parser's records
+    /// stay out of this crate's API.
+    fn of_record(r: &Av1CodecConfigurationRecord) -> Self {
         Av1SeqHeaderFields {
-            seq_profile: s.seq_profile,
-            seq_level_idx_0: s.seq_level_idx_0,
-            seq_tier_0: s.seq_tier_0.into(),
-            high_bitdepth: (c.bit_depth > 8).into(),
-            twelve_bit: (c.bit_depth == 12).into(),
-            monochrome: c.monochrome.into(),
-            chroma_subsampling_x: c.subsampling_x.into(),
-            chroma_subsampling_y: c.subsampling_y.into(),
-            chroma_sample_position: c.chroma_sample_position,
+            seq_profile: r.seq_profile,
+            seq_level_idx_0: r.seq_level_idx_0,
+            seq_tier_0: r.seq_tier_0.into(),
+            high_bitdepth: r.high_bitdepth.into(),
+            twelve_bit: r.twelve_bit.into(),
+            monochrome: r.monochrome.into(),
+            chroma_subsampling_x: r.chroma_subsampling_x.into(),
+            chroma_subsampling_y: r.chroma_subsampling_y.into(),
+            chroma_sample_position: r.chroma_sample_position,
         }
     }
 }
@@ -630,286 +411,27 @@ impl Av1SeqHeaderFields {
     }
 }
 
-/// Strict MSB-first bit reader over a byte slice. Returns `None` on
-/// exhaustion. Used only to walk the Sequence Header OBU payload to
-/// recover the fields needed for `AV1CodecConfigurationRecord` —
-/// arithmetic coding and entropy stuff are out of scope here.
-struct BitReader<'a> {
-    buf: &'a [u8],
-    bit_pos: usize,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, bit_pos: 0 }
-    }
-
-    fn read(&mut self, n: u32) -> Option<u32> {
-        let mut v = 0u32;
-        for _ in 0..n {
-            let byte_idx = self.bit_pos >> 3;
-            if byte_idx >= self.buf.len() {
-                return None;
-            }
-            let bit_idx = 7 - (self.bit_pos & 7);
-            let b = (self.buf[byte_idx] >> bit_idx) & 1;
-            v = (v << 1) | b as u32;
-            self.bit_pos += 1;
-        }
-        Some(v)
-    }
-}
-
-/// Parse the subset of Sequence Header OBU fields needed for the av1C
-/// record (per AV1 spec §5.5.1 + §5.5.2). `payload` is the OBU payload
-/// (the bytes after the OBU header and uleb128 size field).
+/// The fields of a Sequence Header OBU the av1C record states (AV1 spec
+/// §5.5.1 + §5.5.2), read with
+/// `oxideav_bitstream::av1::sequence::parse_sequence_header_obu`.
+/// `payload` is the OBU payload (the bytes after the OBU header and
+/// uleb128 size field).
 ///
-/// Returns `Av1SeqHeaderFields::defaults()` if the payload is too short to
-/// reach a field — av1C will still be built with the Sequence Header OBU
-/// in `configOBUs`, which is the authoritative source per the binding
-/// spec §2.3.4.
+/// Returns `Av1SeqHeaderFields::defaults()` for a payload that is not a
+/// sequence header.
 #[doc(hidden)]
 pub fn parse_av1_seq_header_fields(payload: &[u8]) -> Av1SeqHeaderFields {
-    let mut out = Av1SeqHeaderFields::defaults();
-    let mut br = BitReader::new(payload);
-
-    let Some(sp) = br.read(3) else {
-        return out;
-    };
-    out.seq_profile = sp as u8;
-    let Some(_still_picture) = br.read(1) else {
-        return out;
-    };
-    let Some(reduced) = br.read(1) else {
-        return out;
-    };
-
-    if reduced == 1 {
-        // reduced_still_picture_header path: only seq_level_idx[0] is
-        // signalled; seq_tier[0] = 0 by definition (spec §5.5.1).
-        let Some(lvl) = br.read(5) else { return out };
-        out.seq_level_idx_0 = lvl as u8;
-        out.seq_tier_0 = 0;
-    } else {
-        // Full path: skip the optional timing/decoder-model and operating-
-        // point structures we don't need. We only need operating point 0.
-        let Some(timing_present) = br.read(1) else {
-            return out;
-        };
-        let mut decoder_model_present = 0u32;
-        if timing_present == 1 {
-            // timing_info(): num_units_in_display_tick u(32) +
-            // time_scale u(32) + equal_picture_interval u(1); if set, then
-            // uvlc num_ticks_per_picture_minus_1. We don't read uvlc so
-            // bail to defaults if it's set (rare for live VT input).
-            let Some(_num_units) = br.read(32) else {
-                return out;
-            };
-            let Some(_time_scale) = br.read(32) else {
-                return out;
-            };
-            let Some(equal_pic) = br.read(1) else {
-                return out;
-            };
-            if equal_pic == 1 {
-                // uvlc encoding — give up and rely on configOBUs verbatim.
-                return out;
-            }
-            let Some(dmp) = br.read(1) else { return out };
-            decoder_model_present = dmp;
-            if decoder_model_present == 1 {
-                // decoder_model_info(): 5 + 32 + 10 + 5 = 52 bits. Skip.
-                if br.read(52).is_none() {
-                    return out;
-                }
-            }
+    match av1::sequence::parse_sequence_header_obu(payload) {
+        Ok(s) => {
+            Av1SeqHeaderFields::of_record(&Av1CodecConfigurationRecord::from_sequence_header(&s))
         }
-        let Some(initial_display_present) = br.read(1) else {
-            return out;
-        };
-        let Some(op_cnt_minus_1) = br.read(5) else {
-            return out;
-        };
-
-        for i in 0..=op_cnt_minus_1 {
-            // operating_point_idc[i] u(12)
-            let Some(_op_idc) = br.read(12) else {
-                return out;
-            };
-            let Some(lvl) = br.read(5) else { return out };
-            let mut tier = 0u32;
-            if lvl > 7 {
-                let Some(t) = br.read(1) else { return out };
-                tier = t;
-            }
-            if i == 0 {
-                out.seq_level_idx_0 = lvl as u8;
-                out.seq_tier_0 = tier as u8;
-            }
-            if decoder_model_present == 1 {
-                let Some(dm_for_op) = br.read(1) else {
-                    return out;
-                };
-                if dm_for_op == 1 {
-                    // operating_parameters_info(i): 2 * (bitrate_minus_1
-                    // uvlc) + buffer_size_minus_1 uvlc + ...; we don't
-                    // walk uvlc — give up.
-                    return out;
-                }
-            }
-            if initial_display_present == 1 {
-                let Some(idp_for_op) = br.read(1) else {
-                    return out;
-                };
-                if idp_for_op == 1 {
-                    let Some(_idd_minus_1) = br.read(4) else {
-                        return out;
-                    };
-                }
-            }
-        }
+        Err(_) => Av1SeqHeaderFields::defaults(),
     }
-
-    // Skip to color_config: walk past frame size / id / superblock /
-    // filter-intra / intra-edge-filter / [non-reduced flags] / superres /
-    // cdef / restoration. We only need the bits up to and including
-    // color_config; if any read fails we fall back to defaults.
-    let Some(fwb) = br.read(4) else { return out };
-    let Some(fhb) = br.read(4) else { return out };
-    let n_w = fwb + 1;
-    let n_h = fhb + 1;
-    if br.read(n_w).is_none() {
-        return out;
-    }
-    if br.read(n_h).is_none() {
-        return out;
-    }
-
-    let mut frame_id_present = 0u32;
-    if reduced == 0 {
-        let Some(fid) = br.read(1) else { return out };
-        frame_id_present = fid;
-    }
-    if frame_id_present == 1 {
-        if br.read(4).is_none() {
-            return out;
-        }
-        if br.read(3).is_none() {
-            return out;
-        }
-    }
-    // use_128x128_superblock, enable_filter_intra, enable_intra_edge_filter.
-    if br.read(3).is_none() {
-        return out;
-    }
-    if reduced == 0 {
-        // enable_interintra_compound, enable_masked_compound,
-        // enable_warped_motion, enable_dual_filter, enable_order_hint.
-        let Some(flags5) = br.read(5) else { return out };
-        let enable_order_hint = flags5 & 1;
-        if enable_order_hint == 1 {
-            // enable_jnt_comp + enable_ref_frame_mvs.
-            if br.read(2).is_none() {
-                return out;
-            }
-        }
-        let Some(seq_choose_sct) = br.read(1) else {
-            return out;
-        };
-        let mut seq_force_sct = 2u32; // SELECT_SCREEN_CONTENT_TOOLS = 2.
-        if seq_choose_sct == 0 {
-            let Some(s) = br.read(1) else { return out };
-            seq_force_sct = s;
-        }
-        if seq_force_sct > 0 {
-            let Some(seq_choose_imv) = br.read(1) else {
-                return out;
-            };
-            if seq_choose_imv == 0 && br.read(1).is_none() {
-                return out;
-            }
-        }
-        if enable_order_hint == 1 && br.read(3).is_none() {
-            return out;
-        }
-    }
-    // enable_superres, enable_cdef, enable_restoration.
-    if br.read(3).is_none() {
-        return out;
-    }
-
-    // color_config (spec §5.5.2).
-    let Some(hbd) = br.read(1) else { return out };
-    out.high_bitdepth = hbd as u8;
-    if out.seq_profile == 2 && out.high_bitdepth == 1 {
-        let Some(tb) = br.read(1) else { return out };
-        out.twelve_bit = tb as u8;
-    }
-    if out.seq_profile == 1 {
-        out.monochrome = 0;
-    } else {
-        let Some(mc) = br.read(1) else { return out };
-        out.monochrome = mc as u8;
-    }
-    let Some(cdp) = br.read(1) else { return out };
-    if cdp == 1 {
-        // color_primaries(8) + transfer_characteristics(8) +
-        // matrix_coefficients(8).
-        if br.read(24).is_none() {
-            return out;
-        }
-    }
-    if out.monochrome == 1 {
-        if br.read(1).is_none() {
-            // color_range
-            return out;
-        }
-        out.chroma_subsampling_x = 1;
-        out.chroma_subsampling_y = 1;
-        out.chroma_sample_position = 0;
-        return out;
-    }
-    // color_range path: subsampling depends on seq_profile + BitDepth.
-    if br.read(1).is_none() {
-        return out;
-    }
-    let bit_depth = if out.seq_profile == 2 && out.high_bitdepth == 1 {
-        if out.twelve_bit == 1 { 12 } else { 10 }
-    } else if out.high_bitdepth == 1 {
-        10
-    } else {
-        8
-    };
-    if out.seq_profile == 0 {
-        out.chroma_subsampling_x = 1;
-        out.chroma_subsampling_y = 1;
-    } else if out.seq_profile == 1 {
-        out.chroma_subsampling_x = 0;
-        out.chroma_subsampling_y = 0;
-    } else if bit_depth == 12 {
-        let Some(sx) = br.read(1) else { return out };
-        out.chroma_subsampling_x = sx as u8;
-        if out.chroma_subsampling_x == 1 {
-            let Some(sy) = br.read(1) else { return out };
-            out.chroma_subsampling_y = sy as u8;
-        } else {
-            out.chroma_subsampling_y = 0;
-        }
-    } else {
-        out.chroma_subsampling_x = 1;
-        out.chroma_subsampling_y = 0;
-    }
-    if out.chroma_subsampling_x == 1
-        && out.chroma_subsampling_y == 1
-        && let Some(csp) = br.read(2)
-    {
-        out.chroma_sample_position = csp as u8;
-    }
-    out
 }
 
 /// Build an `AV1CodecConfigurationRecord` from a Sequence Header OBU,
-/// per the AV1 ISOBMFF binding spec §2.3.3.
+/// per the AV1 ISOBMFF binding spec §2.3.3
+/// (`oxideav_bitstream::av1::av1c::write_av1c`).
 ///
 /// The byte layout (all big-endian, bit-packed from the MSB):
 ///
@@ -922,113 +444,41 @@ pub fn parse_av1_seq_header_fields(payload: &[u8]) -> Av1SeqHeaderFields {
 ///   `reserved(4) = 0`.
 /// * Bytes 4..: `configOBUs[]` — the Sequence Header OBU verbatim.
 ///
-/// We always set `initial_presentation_delay_present = 0` because our
-/// extension-atom path produces a record valid for the entire decode
-/// stream and the spec leaves the `initial_display_delay_minus_1[0]`
-/// signalling inside the Sequence Header OBU.
+/// `initial_presentation_delay_present` is always 0: the record is
+/// valid for the entire stream and the spec leaves the
+/// `initial_display_delay_minus_1[0]` signalling inside the Sequence
+/// Header OBU.
+///
+/// Bytes that are not one readable Sequence Header OBU are still
+/// carried as `configOBUs`, behind the fields of an 8-bit 4:2:0
+/// main-profile stream ([`Av1SeqHeaderFields::defaults`]).
 ///
 /// VideoToolbox picks this record up via
 /// `kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms` keyed
 /// by the four-character atom name `"av1C"`.
 pub fn build_av1c_config_record(sequence_header_obu: &[u8]) -> Vec<u8> {
-    // Try to extract the Sequence Header payload — i.e. strip the OBU
-    // header + uleb128 size field — so we can pull the seq_profile /
-    // level / tier / colour-config fields per the binding spec. If
-    // anything looks malformed we fall back to the defaults; the
-    // configOBUs field always carries the OBU verbatim so consumers can
-    // re-derive everything.
-    let fields = sequence_header_payload(sequence_header_obu)
-        .map(
-            |payload| match oxideav_bitstream::av1::parse_sequence_header(payload) {
-                Ok(s) => Av1SeqHeaderFields::of_sequence_header(&s),
-                // Outside the shared parser's envelope (several
-                // operating points): the local walk gets what it can.
-                Err(_) => parse_av1_seq_header_fields(payload),
-            },
-        )
-        .unwrap_or_else(Av1SeqHeaderFields::defaults);
-
-    let mut out = Vec::with_capacity(4 + sequence_header_obu.len());
-    // Byte 0: marker = 1 in bit 7, version = 1 in bits 6..0.
-    out.push(0x81);
-    // Byte 1: seq_profile in bits 7..5, seq_level_idx_0 in bits 4..0.
-    out.push(((fields.seq_profile & 0x07) << 5) | (fields.seq_level_idx_0 & 0x1F));
-    // Byte 2: seq_tier_0 bit 7, high_bitdepth bit 6, twelve_bit bit 5,
-    // monochrome bit 4, chroma_subsampling_x bit 3,
-    // chroma_subsampling_y bit 2, chroma_sample_position bits 1..0.
-    let mut b2 = 0u8;
-    b2 |= (fields.seq_tier_0 & 1) << 7;
-    b2 |= (fields.high_bitdepth & 1) << 6;
-    b2 |= (fields.twelve_bit & 1) << 5;
-    b2 |= (fields.monochrome & 1) << 4;
-    b2 |= (fields.chroma_subsampling_x & 1) << 3;
-    b2 |= (fields.chroma_subsampling_y & 1) << 2;
-    b2 |= fields.chroma_sample_position & 0x03;
-    out.push(b2);
-    // Byte 3: reserved(3)=0, initial_presentation_delay_present(1)=0,
-    // reserved(4)=0.
-    out.push(0);
-    // configOBUs: Sequence Header OBU verbatim.
-    out.extend_from_slice(sequence_header_obu);
-    out
-}
-
-/// Strip the OBU header + uleb128 size field off a Sequence Header OBU,
-/// returning the payload slice. Mirrors `find_av1_obu`'s framing.
-fn sequence_header_payload(obu: &[u8]) -> Option<&[u8]> {
-    if obu.is_empty() {
-        return None;
-    }
-    let header = obu[0];
-    if (header & 0x80) != 0 {
-        return None;
-    }
-    let extension_flag = (header & 0x04) != 0;
-    let has_size_field = (header & 0x02) != 0;
-    if !has_size_field {
-        return None;
-    }
-    let mut cursor = 1usize;
-    if extension_flag {
-        if cursor >= obu.len() {
-            return None;
-        }
-        cursor += 1;
-    }
-    let (obu_size, consumed) = read_uleb128(obu, cursor)?;
-    cursor += consumed;
-    let end = cursor.checked_add(obu_size as usize)?;
-    if end > obu.len() {
-        return None;
-    }
-    Some(&obu[cursor..end])
+    av1::av1c::write_av1c(sequence_header_obu).unwrap_or_else(|_| {
+        let mut record = Av1CodecConfigurationRecord::default();
+        record.chroma_subsampling_x = true;
+        record.chroma_subsampling_y = true;
+        record
+            .with_config_obus(sequence_header_obu.to_vec())
+            .write()
+            .unwrap_or_default()
+    })
 }
 
 // ─────────────────────────── VVC (H.266) helpers ─────────────────────────────
 //
-// All VVC byte-stream / NAL-unit-type / configuration-record layout below is
-// derived from:
-//
-// * Rec. ITU-T H.266 (V4) (01/2026) — `docs/video/h266/T-REC-H.266-202601-I.pdf`.
-//   - §7.3.1.2 NAL unit header (2 bytes: `forbidden_zero_bit(1)` +
-//     `nuh_reserved_zero_bit(1)` + `nuh_layer_id(6)` + `nal_unit_type(5)` +
-//     `nuh_temporal_id_plus1(3)`).
-//   - Table 5 — NAL unit type codes (TRAIL_NUT = 0, IDR_W_RADL = 7,
-//     IDR_N_LP = 8, CRA_NUT = 9, GDR_NUT = 10, OPI_NUT = 12, DCI_NUT = 13,
-//     VPS_NUT = 14, SPS_NUT = 15, PPS_NUT = 16, PREFIX_APS_NUT = 17,
-//     SUFFIX_APS_NUT = 18, PH_NUT = 19, AUD_NUT = 20, …).
-//   - Annex B — byte stream format: each NAL unit is preceded by a 3-byte
-//     start code prefix `0x00 0x00 0x01`, optionally preceded by one or
-//     more leading/trailing/zero-bytes (so 4-byte `0x00 0x00 0x00 0x01`
-//     also marks a NAL boundary).
-//
-// * ISO/IEC 14496-15:2024 §11.2.4.2 — `VvcDecoderConfigurationRecord`:
-//   `docs/container/isobmff/ISO_IEC_14496-15-2024.pdf`. The minimal record
-//   we build sets `ptl_present_flag = 0` (PTL re-extracted by the decoder
-//   from the SPS) and arrays it in the recommended order DCI, OPI, VPS,
-//   SPS, PPS, PREFIX_APS, with `LengthSizeMinusOne = 3` (4-byte length
-//   prefix) so VT picks up the NAL units via length-prefix framing inside
-//   the format-description extension atom.
+// The NAL unit type codes of Rec. ITU-T H.266 Table 5 and helpers over
+// an Annex B byte stream, kept for callers of earlier releases. The VVC
+// decoder itself is the shared NAL-stream decoder (`crate::decoder`);
+// every helper here hands the stream to `oxideav-bitstream`: Annex B
+// framing (`h264::stream::nal_units`, the byte stream format is the same
+// for the three standards), NAL unit header fields (`nal::NalCodec`),
+// access unit boundaries (`nal::access_unit_ranges`) and the
+// `VvcDecoderConfigurationRecord` of ISO/IEC 14496-15 §11.2.4.2
+// (`h266::vvcc::write_vvcc`).
 
 /// Selected `nal_unit_type` codes from H.266 Table 5 used by the
 /// access-unit splitter and the vvcC configuration-record builder. Each
@@ -1058,73 +508,51 @@ pub const VVC_NUT_SUFFIX_SEI: u8 = 24;
 pub const VVC_NUT_FD: u8 = 25;
 
 /// Return `true` for a VCL NAL unit type (0..11, the slice-carrying types
-/// per H.266 Table 5). Used to distinguish VCL boundaries from parameter
-/// set boundaries when carving access units.
+/// per H.266 Table 5).
 pub fn vvc_is_vcl_nut(nut: u8) -> bool {
-    nut <= 11
+    Syntax::Vvc.is_vcl(nut)
 }
 
-/// Decode the 5-bit `nal_unit_type` from a 2-byte VVC NAL unit header.
-/// Returns `None` if `header` is shorter than 2 bytes or if the byte 0
+/// The 5-bit `nal_unit_type` of a 2-byte VVC NAL unit header. Returns
+/// `None` if `header` is shorter than 2 bytes or if the
 /// `forbidden_zero_bit` / `nuh_reserved_zero_bit` are set (both must be 0
 /// per H.266 §7.4.2.2 — non-zero indicates non-VVC data or a corrupted
 /// stream).
 pub fn vvc_nal_unit_type(header: &[u8]) -> Option<u8> {
-    if header.len() < 2 {
-        return None;
-    }
-    // Byte 0 layout: forbidden_zero_bit(1) | nuh_reserved_zero_bit(1) |
-    // nuh_layer_id(6). The two top bits must both be 0.
-    if (header[0] & 0xC0) != 0 {
-        return None;
-    }
-    // Byte 1 layout: nal_unit_type(5) | nuh_temporal_id_plus1(3).
-    Some((header[1] >> 3) & 0x1F)
+    // `layer_id` is the low six bits of the first byte: a header whose
+    // first byte is more than that has one of the two zero bits set.
+    let nut = Syntax::Vvc.nal_unit_type(header)?;
+    (Syntax::Vvc.layer_id(header) == header.first().copied()).then_some(nut)
 }
 
-/// Walk a VVC Annex-B byte stream and return a vector of `(offset, length)`
-/// pairs where each entry covers a single NAL unit's bytes — *not*
-/// including the preceding start code prefix.
-///
-/// Start codes per H.266 Annex B are `0x00 0x00 0x01` (3 bytes) optionally
-/// preceded by a `zero_byte = 0x00` (the 4-byte form `0x00 0x00 0x00 0x01`).
-/// The walker recognises both forms. Bytes between NAL units that aren't
-/// part of a start code (rare leading/trailing zero bytes) are dropped.
+/// Offset in `buf` of a NAL unit [`annex_b_nals`] found in it.
+fn offset_in(buf: &[u8], nal: &[u8]) -> usize {
+    nal.as_ptr() as usize - buf.as_ptr() as usize
+}
+
+/// Offset in `buf` of the start code prefix in front of the NAL unit at
+/// `at`: three bytes, and the `zero_byte` before them when there is one
+/// (H.266 Annex B).
+fn start_code_offset(buf: &[u8], at: usize) -> usize {
+    let prefix = at.saturating_sub(3);
+    if prefix > 0 && buf[prefix - 1] == 0 {
+        prefix - 1
+    } else {
+        prefix
+    }
+}
+
+/// The NAL units of a VVC Annex-B byte stream as `(offset, length)`
+/// pairs, each covering a single NAL unit's bytes — *not* including the
+/// preceding start code prefix, nor the zero bytes that trail a unit.
 ///
 /// Returns an empty vector for an empty input or for input that contains no
 /// start codes at all.
 pub fn split_vvc_nal_units(buf: &[u8]) -> Vec<(usize, usize)> {
-    let mut nal_starts: Vec<usize> = Vec::new();
-    let mut i = 0usize;
-    while i + 3 <= buf.len() {
-        if buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1 {
-            nal_starts.push(i + 3);
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(nal_starts.len());
-    for (idx, &start) in nal_starts.iter().enumerate() {
-        let mut end = nal_starts.get(idx + 1).copied().unwrap_or(buf.len());
-        // The next NAL's start-code prefix can be either 3 or 4 bytes; back
-        // up `end` past any preceding `zero_byte` (and past the start code
-        // prefix itself, which is `start - 3` for the next NAL).
-        if let Some(&next_start) = nal_starts.get(idx + 1) {
-            // next_start points to the byte AFTER the start code prefix, so
-            // the prefix occupies bytes `next_start - 3 .. next_start`. The
-            // optional preceding zero_byte sits at `next_start - 4` if the
-            // 4-byte form is in use.
-            end = next_start.saturating_sub(3);
-            if end > start && buf[end - 1] == 0 {
-                end -= 1;
-            }
-        }
-        if end > start {
-            out.push((start, end - start));
-        }
-    }
-    out
+    annex_b_nals(buf)
+        .into_iter()
+        .map(|nal| (offset_in(buf, nal), nal.len()))
+        .collect()
 }
 
 /// Extract every NAL unit of a given `nal_unit_type` from a VVC Annex-B
@@ -1132,16 +560,9 @@ pub fn split_vvc_nal_units(buf: &[u8]) -> Vec<(usize, usize)> {
 /// RBSP) with no start code prefix. Useful for harvesting VPS / SPS / PPS
 /// to populate a `VvcDecoderConfigurationRecord` array.
 pub fn extract_vvc_nals_of_type(buf: &[u8], nut: u8) -> Vec<&[u8]> {
-    let mut out: Vec<&[u8]> = Vec::new();
-    for (off, len) in split_vvc_nal_units(buf) {
-        let nal = &buf[off..off + len];
-        if let Some(t) = vvc_nal_unit_type(nal)
-            && t == nut
-        {
-            out.push(nal);
-        }
-    }
-    out
+    let mut nals = annex_b_nals(buf);
+    nals.retain(|nal| vvc_nal_unit_type(nal) == Some(nut));
+    nals
 }
 
 /// Extract the VVC configuration prefix — the leading non-VCL NAL units
@@ -1151,244 +572,85 @@ pub fn extract_vvc_nals_of_type(buf: &[u8], nut: u8) -> Vec<&[u8]> {
 /// Returns the slice of `buf` from offset 0 up to (but not including) the
 /// start code prefix of the first VCL NAL unit. Returns `None` if `buf`
 /// starts with a VCL NAL unit (no configuration to extract) or contains
-/// no NAL units at all.
-///
-/// The slice is suitable as the bitstream prefix that would be supplied to
-/// `build_vvc_decoder_config_record` after this function pulls the parameter
-/// sets via `extract_vvc_nals_of_type`.
+/// no VCL NAL unit at all.
 pub fn extract_vvc_config_prefix(buf: &[u8]) -> Option<&[u8]> {
-    // Walk the start codes; for each one inspect the NAL unit type and stop
-    // when we see a VCL boundary. Return `Some` of the slice from offset 0
-    // up to the start of the start code prefix of the first VCL NAL.
-    let mut i = 0usize;
-    while i + 3 <= buf.len() {
-        if buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1 {
-            // Start code at [i..i+3]; NAL starts at i+3. Check VCL.
-            let nal_off = i + 3;
-            if nal_off + 2 <= buf.len()
-                && let Some(nut) = vvc_nal_unit_type(&buf[nal_off..nal_off + 2])
-                && vvc_is_vcl_nut(nut)
-            {
-                // Back up past an optional preceding zero_byte (the
-                // 4-byte start code form `00 00 00 01`).
-                let mut prefix_end = i;
-                if prefix_end > 0 && buf[prefix_end - 1] == 0 {
-                    prefix_end -= 1;
-                }
-                return if prefix_end == 0 {
-                    None
-                } else {
-                    Some(&buf[..prefix_end])
-                };
-            }
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    None
-}
-
-/// Build an array entry for a `VvcDecoderConfigurationRecord`:
-/// `array_completeness(1) | reserved(2)=0 | NAL_unit_type(5)` byte,
-/// followed by (when `nut` is neither DCI_NUT nor OPI_NUT) a `u16` count of
-/// NAL units, then for each NAL unit a `u16 nal_unit_length` and the NAL
-/// unit bytes themselves.
-///
-/// `array_completeness` is set to `0` (NAL units of the indicated type
-/// could also appear in samples) since we don't enforce in-band/out-of-band
-/// exclusivity in this round.
-fn build_vvc_array(nut: u8, nals: &[&[u8]]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    // First byte: array_completeness(1) | reserved(2)=0 | NAL_unit_type(5).
-    out.push(nut & 0x1F);
-    if nut != VVC_NUT_DCI && nut != VVC_NUT_OPI {
-        let count = nals.len().min(u16::MAX as usize) as u16;
-        out.extend_from_slice(&count.to_be_bytes());
-    }
-    for nal in nals {
-        let len = nal.len().min(u16::MAX as usize) as u16;
-        out.extend_from_slice(&len.to_be_bytes());
-        out.extend_from_slice(&nal[..len as usize]);
-    }
-    out
+    let nals = annex_b_nals(buf);
+    let first_vcl = nals
+        .iter()
+        .find(|nal| vvc_nal_unit_type(nal).is_some_and(vvc_is_vcl_nut))?;
+    let end = start_code_offset(buf, offset_in(buf, first_vcl));
+    (end > 0).then(|| &buf[..end])
 }
 
 /// Build a minimal `VvcDecoderConfigurationRecord` (vvcC payload, per
 /// ISO/IEC 14496-15 §11.2.4.2.2) from the parameter-set NAL units found in
-/// `prefix` (a VVC Annex-B byte stream).
+/// `prefix` (a VVC Annex-B byte stream), with
+/// `oxideav_bitstream::h266::vvcc::write_vvcc`.
 ///
 /// Layout (`ptl_present_flag = 0` form, which lets VT re-extract PTL from
 /// the SPS):
 ///
 /// * Byte 0: `reserved(5) = 0b11111` | `LengthSizeMinusOne(2) = 3` |
-///   `ptl_present_flag(1) = 0` → `0b11111110` = `0xFE`. The
-///   `LengthSizeMinusOne = 3` selects the standard 4-byte length prefix for
-///   the NAL units VT will see in the bitstream payload going through
-///   `submit_frame`.
+///   `ptl_present_flag(1) = 0` → `0b11111110` = `0xFE`.
 /// * Byte 1: `num_of_arrays`.
 /// * Bytes 2..: array entries in the order recommended by the spec —
-///   DCI, OPI, VPS, SPS, PPS, prefix APS.
+///   DCI, OPI, VPS, SPS, PPS, prefix APS, `array_completeness` 0.
 ///
 /// Arrays that have no NAL units in `prefix` are omitted (so a stream with
-/// only VPS+SPS+PPS produces a 3-array record).
+/// only VPS+SPS+PPS produces a 3-array record). Units no record can hold
+/// (a second DCI or OPI unit, a unit above 65 535 bytes) leave a record
+/// without arrays.
 ///
 /// VideoToolbox picks this record up via
 /// `kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms` keyed by
 /// the four-character atom name `"vvcC"`.
 pub fn build_vvc_decoder_config_record(prefix: &[u8]) -> Vec<u8> {
-    // Harvest each parameter-set NAL unit type the spec's array order
-    // recommends. Each list's elements are slices into `prefix` (no start
-    // codes, just the NAL bytes themselves).
-    let dci = extract_vvc_nals_of_type(prefix, VVC_NUT_DCI);
-    let opi = extract_vvc_nals_of_type(prefix, VVC_NUT_OPI);
-    let vps = extract_vvc_nals_of_type(prefix, VVC_NUT_VPS);
-    let sps = extract_vvc_nals_of_type(prefix, VVC_NUT_SPS);
-    let pps = extract_vvc_nals_of_type(prefix, VVC_NUT_PPS);
-    let prefix_aps = extract_vvc_nals_of_type(prefix, VVC_NUT_PREFIX_APS);
-
-    // Build each array body (skipping empty arrays).
-    let arrays: Vec<(u8, &[&[u8]])> = [
-        (VVC_NUT_DCI, dci.as_slice()),
-        (VVC_NUT_OPI, opi.as_slice()),
-        (VVC_NUT_VPS, vps.as_slice()),
-        (VVC_NUT_SPS, sps.as_slice()),
-        (VVC_NUT_PPS, pps.as_slice()),
-        (VVC_NUT_PREFIX_APS, prefix_aps.as_slice()),
-    ]
-    .into_iter()
-    .filter(|(_, n)| !n.is_empty())
-    .collect();
-
-    let num_of_arrays = arrays.len().min(u8::MAX as usize) as u8;
-
-    let mut out: Vec<u8> = Vec::new();
-    // Byte 0: reserved(5)=0b11111 | LengthSizeMinusOne(2)=3 | ptl_present(1)=0.
-    out.push(0b1111_1110);
-    // Byte 1: num_of_arrays.
-    out.push(num_of_arrays);
-    for (nut, nals) in arrays {
-        out.extend_from_slice(&build_vvc_array(nut, nals));
-    }
-    out
+    const IN_RECORD: [u8; 6] = [
+        VVC_NUT_DCI,
+        VVC_NUT_OPI,
+        VVC_NUT_VPS,
+        VVC_NUT_SPS,
+        VVC_NUT_PPS,
+        VVC_NUT_PREFIX_APS,
+    ];
+    let mut nals = annex_b_nals(prefix);
+    nals.retain(|nal| vvc_nal_unit_type(nal).is_some_and(|nut| IN_RECORD.contains(&nut)));
+    crate::nalfront::build_vvcc(&nals).unwrap_or_else(|_| vec![0xFE, 0])
 }
 
 /// Split a VVC Annex-B elementary-stream buffer into per-access-unit
-/// payloads.
+/// payloads, each with the start code prefixes of its NAL units.
 ///
-/// H.266 §7.4.2.4 specifies that an access unit (AU) begins at an AUD NAL
-/// unit when one is present, or otherwise at the first VCL NAL unit of a
-/// new picture (signalled by the picture header `PH_NUT` immediately
-/// preceding the first VCL slice, or by a slice-header context change for
-/// streams that omit PH_NUT). For VT submission, splitting on either of:
-///
-///   * an `AUD_NUT` (= 20), or
-///   * a `PH_NUT` (= 19), or
-///   * a transition from non-VCL to VCL when no PH_NUT has been seen in the
-///     current pending unit
-///
-/// yields per-picture access units valid as VT `CMSampleBuffer` payloads.
-/// All leading parameter-set NAL units (DCI / OPI / VPS / SPS / PPS /
-/// PREFIX_APS) preceding the first VCL boundary are attached to the first
-/// access unit so the VOL / sequence configuration travels with it.
+/// The boundaries are those of `oxideav_bitstream::nal::access_unit_ranges`
+/// (H.266 §7.4.2.4.3, §7.4.2.4.4): after the first coded slice of an
+/// access unit, the next one opens at an AUD, OPI, DCI, parameter set,
+/// prefix APS, picture header or prefix SEI NAL unit, or at a slice that
+/// carries its own picture header. Everything before the first coded
+/// slice rides with the first access unit, and the units cover `buf`
+/// without gaps.
 ///
 /// If no start codes are present in `buf`, the buffer is returned as a
 /// single access unit (defensive: shouldn't happen for a valid VVC
 /// elementary stream).
 pub fn split_vvc_access_units(buf: &[u8]) -> Vec<&[u8]> {
-    // Collect (start_code_prefix_start, nal_unit_type) for every NAL.
-    // start_code_prefix_start is the byte index of the first `0x00` of the
-    // start code prefix (3- or 4-byte form), so slicing
-    // `buf[prefix_start..next_prefix_start]` produces a slice whose first
-    // bytes are the start code prefix itself — exactly what VT wants.
-    let mut nal_info: Vec<(usize, u8)> = Vec::new();
-    let mut i = 0usize;
-    while i + 3 <= buf.len() {
-        if buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1 {
-            let nal_off = i + 3;
-            // Determine the prefix start (back up one if preceded by 0x00).
-            let prefix_start = if i > 0 && buf[i - 1] == 0 { i - 1 } else { i };
-            // Decode nal_unit_type from the 2-byte header that follows the
-            // start code prefix.
-            let nut = if nal_off + 2 <= buf.len() {
-                vvc_nal_unit_type(&buf[nal_off..nal_off + 2]).unwrap_or(0xFF)
-            } else {
-                0xFF
-            };
-            nal_info.push((prefix_start, nut));
-            i = nal_off; // continue scanning from the byte after start code
-        } else {
-            i += 1;
-        }
-    }
-
-    if nal_info.is_empty() {
+    let nals = annex_b_nals(buf);
+    if nals.is_empty() {
         return if buf.is_empty() {
             Vec::new()
         } else {
             vec![buf]
         };
     }
-
-    // Determine the offset at which each access unit begins. AU 0 starts
-    // at offset 0 and absorbs every leading non-VCL NAL plus the first
-    // picture header (PH_NUT) / AUD and the first VCL. Subsequent AU
-    // boundaries fire at the next *occurrence* of:
-    //   - an AUD_NUT,
-    //   - a PH_NUT, or
-    //   - a VCL NAL when no PH_NUT was seen since the last boundary.
-    //
-    // The "saw_*" flags track state since the most recent boundary; the
-    // first PH/AUD does not re-open AU 0, it merely arms the state so that
-    // the *next* PH/AUD/VCL-after-VCL fires.
-    let mut au_starts: Vec<usize> = vec![0];
-    let mut saw_vcl_in_current = false;
-    let mut saw_ph_in_current = false;
-    let mut saw_aud_in_current = false;
-    for (idx, &(prefix_start, nut)) in nal_info.iter().enumerate() {
-        if idx == 0 {
-            // AU 0 always starts at NAL 0 — record the boundary's flags
-            // based on its type so a same-type NAL later opens AU 1.
-            match nut {
-                VVC_NUT_PH => saw_ph_in_current = true,
-                VVC_NUT_AUD => saw_aud_in_current = true,
-                t if vvc_is_vcl_nut(t) => saw_vcl_in_current = true,
-                _ => {}
-            }
-            continue;
-        }
-        let start_new = match nut {
-            VVC_NUT_AUD if saw_aud_in_current || saw_vcl_in_current || saw_ph_in_current => true,
-            VVC_NUT_PH if saw_ph_in_current || saw_vcl_in_current => true,
-            t if vvc_is_vcl_nut(t) && !saw_ph_in_current && saw_vcl_in_current => true,
-            _ => false,
-        };
-        if start_new {
-            au_starts.push(prefix_start);
-            saw_vcl_in_current = false;
-            saw_ph_in_current = false;
-            saw_aud_in_current = false;
-        }
-        match nut {
-            VVC_NUT_PH => saw_ph_in_current = true,
-            VVC_NUT_AUD => saw_aud_in_current = true,
-            t if vvc_is_vcl_nut(t) => saw_vcl_in_current = true,
-            _ => {}
-        }
-    }
-
-    // AU 0's prefix_start is always 0 (so the leading parameter sets ride
-    // with the first picture). For each AU, the next AU's prefix_start
-    // bounds the slice end; for the final AU, the end is buf.len().
-    let mut out: Vec<&[u8]> = Vec::with_capacity(au_starts.len());
-    for (idx, &start) in au_starts.iter().enumerate() {
-        let begin = if idx == 0 { 0 } else { start };
-        let end = au_starts.get(idx + 1).copied().unwrap_or(buf.len());
-        if end > begin {
-            out.push(&buf[begin..end]);
-        }
-    }
-    out
+    let ranges = access_unit_ranges(Syntax::Vvc, &nals);
+    // Where each access unit after the first begins in `buf`.
+    let mut starts: Vec<usize> = ranges
+        .iter()
+        .skip(1)
+        .map(|range| start_code_offset(buf, offset_in(buf, nals[range.start])))
+        .collect();
+    starts.insert(0, 0);
+    starts.push(buf.len());
+    starts.windows(2).map(|w| &buf[w[0]..w[1]]).collect()
 }
 
 // ─────────────────────────── Coded-size probes ───────────────────────────────
@@ -1415,16 +677,12 @@ impl CodedConfig {
     }
 }
 
-/// Picture size (`X` × `Y`, T.81 §B.2.2) of the first DCT-process SOF
-/// segment of a JPEG image, `None` without one (or with `Y = 0`, a
+/// Picture size (`X` × `Y`, T.81 §B.2.2) of the DCT-process frame
+/// header of a JPEG image, `None` without one (or with `Y = 0`, a
 /// height defined later by DNL).
 pub fn jpeg_sof_size(data: &[u8]) -> Option<(usize, usize)> {
-    let seg = jpeg_sof_segment(data)?;
-    if seg.len() < 5 {
-        return None;
-    }
-    let y = u16::from_be_bytes([seg[1], seg[2]]) as usize;
-    let x = u16::from_be_bytes([seg[3], seg[4]]) as usize;
+    let frame = jpeg_frame_header(data)?;
+    let (x, y) = (usize::from(frame.width), usize::from(frame.height));
     (x > 0 && y > 0).then_some((x, y))
 }
 
@@ -2165,11 +1423,9 @@ impl BlobDecoder {
             },
             FrameSplit::Mpeg2Es => CodedConfig::sized(mpeg2_sequence_size(unit)?),
             FrameSplit::Av1Whole => {
-                let sh = extract_av1_sequence_header_obu(unit).filter(|s| !s.is_empty())?;
-                let atom = Some(("av1C", build_av1c_config_record(sh)));
-                match sequence_header_payload(sh)
-                    .and_then(|p| oxideav_bitstream::av1::parse_sequence_header(p).ok())
-                {
+                let sh = av1::find_sequence_header_obu(unit).ok()??;
+                let atom = Some(("av1C", build_av1c_config_record(sh.obu)));
+                match av1::sequence::parse_sequence_header_obu(sh.payload).ok() {
                     Some(s) => {
                         let c = &s.color_config;
                         let (cp, tc, mc) = c.color_description.unwrap_or((2, 2, 2));
@@ -2437,8 +1693,8 @@ impl Decoder for BlobDecoder {
         // timestamps so VT keeps a monotone presentation timeline).
         let units: Vec<&[u8]> = match self.framer {
             FrameSplit::Whole | FrameSplit::Av1Whole => vec![&packet.data[..]],
-            FrameSplit::Mpeg2Es => split_mpeg2_access_units(&packet.data),
-            FrameSplit::Mpeg4PartTwoEs => split_mpeg4_part_two_access_units(&packet.data),
+            FrameSplit::Mpeg2Es => mpeg2::split_pictures(&packet.data),
+            FrameSplit::Mpeg4PartTwoEs => mpeg4part2::split_vops(&packet.data),
         };
         let mut unpaired = Ok(());
         for (idx, unit) in units.iter().enumerate() {
@@ -3338,10 +2594,13 @@ mod tests {
         VVC_NUT_PPS, VVC_NUT_PREFIX_APS, VVC_NUT_SPS, VVC_NUT_TRAIL, VVC_NUT_VPS,
         build_av1c_config_record, build_mpeg4_part_two_esds, build_vvc_decoder_config_record,
         extract_av1_sequence_header_obu, extract_mpeg4_part_two_vol, extract_vvc_config_prefix,
-        extract_vvc_nals_of_type, parse_av1_seq_header_fields, split_mpeg2_access_units,
-        split_mpeg4_part_two_access_units, split_vvc_access_units, split_vvc_nal_units,
-        vvc_is_vcl_nut, vvc_nal_unit_type,
+        extract_vvc_nals_of_type, parse_av1_seq_header_fields, split_vvc_access_units,
+        split_vvc_nal_units, vvc_is_vcl_nut, vvc_nal_unit_type,
     };
+    // The splits the decoder hands MPEG-2 and MPEG-4 Part 2 packets to:
+    // the cases below pin what it relies on.
+    use oxideav_bitstream::mpeg2::split_pictures as split_mpeg2_access_units;
+    use oxideav_bitstream::mpeg4part2::split_vops as split_mpeg4_part_two_access_units;
 
     #[test]
     fn mpeg2_field_pictures_pair_up() {
@@ -3381,6 +2640,63 @@ mod tests {
         }
         assert!(carries_mpeg4_vol(vol));
         assert!(!carries_mpeg4_vol(&[0, 0, 1, 0xB3, 0x00]));
+    }
+
+    /// A JPEG image up to its frame header: SOI, then SOF`n` with the
+    /// given precision and `(H, V)` sampling factors, 64x48.
+    fn jpeg_head(sof: u8, precision: u8, sampling: &[(u8, u8)]) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8, 0xFF, sof];
+        out.extend((8 + 3 * sampling.len() as u16).to_be_bytes());
+        out.extend([precision, 0, 48, 0, 64, sampling.len() as u8]);
+        for (i, &(h, v)) in sampling.iter().enumerate() {
+            out.extend([i as u8 + 1, h << 4 | v, u8::from(i > 0)]);
+        }
+        out
+    }
+
+    /// The label follows the ratio of the sampling factors, whichever
+    /// way an encoder writes them, and the size is the frame header's.
+    #[test]
+    fn jpeg_labels_from_the_frame_header() {
+        use super::{jpeg_sof_label, jpeg_sof_size};
+        use oxideav_core::PixelFormat as P;
+        for (sampling, label) in [
+            (&[(1, 1)][..], Some(P::Gray8)),
+            (&[(2, 2), (1, 1), (1, 1)], Some(P::YuvJ420P)),
+            (&[(2, 1), (1, 1), (1, 1)], Some(P::YuvJ422P)),
+            // 4:2:2 written with doubled vertical factors.
+            (&[(2, 2), (1, 2), (1, 2)], Some(P::YuvJ422P)),
+            (&[(1, 1), (1, 1), (1, 1)], Some(P::YuvJ444P)),
+            (&[(2, 2), (2, 2), (2, 2)], Some(P::YuvJ444P)),
+            (&[(1, 2), (1, 1), (1, 1)], Some(P::YuvJ444P)),
+            (&[(4, 1), (1, 1), (1, 1)], Some(P::Yuv411P)),
+            // Chroma finer than luma, two layouts of chroma, CMYK.
+            (&[(1, 1), (2, 2), (2, 2)], None),
+            (&[(2, 2), (1, 1), (2, 1)], None),
+            (&[(1, 1), (1, 1), (1, 1), (1, 1)], None),
+        ] {
+            let data = jpeg_head(0xC0, 8, sampling);
+            assert_eq!(jpeg_sof_label(&data), label, "{sampling:?}");
+            assert_eq!(jpeg_sof_size(&data), Some((64, 48)), "{sampling:?}");
+        }
+        let yuv420: &[(u8, u8)] = &[(2, 2), (1, 1), (1, 1)];
+        // Progressive and arithmetic DCT frames are read; 12-bit,
+        // lossless and differential ones have no label here.
+        for sof in [0xC1, 0xC2, 0xC9, 0xCA] {
+            assert_eq!(
+                jpeg_sof_label(&jpeg_head(sof, 8, yuv420)),
+                Some(P::YuvJ420P)
+            );
+        }
+        assert_eq!(jpeg_sof_label(&jpeg_head(0xC1, 12, yuv420)), None);
+        for sof in [0xC3, 0xC5, 0xC6, 0xC7, 0xCB, 0xCD, 0xCE, 0xCF] {
+            assert_eq!(jpeg_sof_label(&jpeg_head(sof, 8, yuv420)), None, "{sof:#x}");
+            assert_eq!(jpeg_sof_size(&jpeg_head(sof, 8, yuv420)), None, "{sof:#x}");
+        }
+        // Not a JPEG image, or one cut before its frame header.
+        assert_eq!(jpeg_sof_label(&[]), None);
+        assert_eq!(jpeg_sof_label(&[0xFF, 0xD8]), None);
+        assert_eq!(jpeg_sof_size(&jpeg_head(0xC0, 8, yuv420)[2..]), None);
     }
 
     // Start codes: B3 = sequence header, B8 = GOP, 00 = picture, B5 = ext.
@@ -3892,17 +3208,63 @@ mod tests {
         assert_eq!(&av1c[4..], &sh);
     }
 
+    /// Pack `(value, width)` fields MSB first, zero-padded to a byte.
+    fn av1_bits(fields: &[(u32, u32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut filled = 0u32;
+        for &(value, width) in fields {
+            for bit in (0..width).rev() {
+                if filled % 8 == 0 {
+                    out.push(0u8);
+                }
+                *out.last_mut().unwrap() |= (((value >> bit) & 1) as u8) << (7 - filled % 8);
+                filled += 1;
+            }
+        }
+        out
+    }
+
+    /// A `reduced_still_picture_header` sequence header payload (AV1
+    /// spec §5.5.1) for a 16x16 8-bit picture of `profile` at `level`.
+    fn av1_still_sequence_header(profile: u32, level: u32) -> Vec<u8> {
+        let mut fields = vec![
+            (profile, 3),
+            (1, 1), // still_picture
+            (1, 1), // reduced_still_picture_header
+            (level, 5),
+            (3, 4),  // frame_width_bits_minus_1
+            (3, 4),  // frame_height_bits_minus_1
+            (15, 4), // max_frame_width_minus_1
+            (15, 4), // max_frame_height_minus_1
+            (0, 3),  // 128x128 superblocks, filter intra, intra edge filter
+            (0, 3),  // superres, cdef, restoration
+            (0, 1),  // high_bitdepth
+        ];
+        if profile != 1 {
+            fields.push((0, 1)); // mono_chrome
+        }
+        fields.extend([
+            (0, 1), // color_description_present_flag
+            (0, 1), // color_range
+        ]);
+        if profile == 0 {
+            fields.push((0, 2)); // chroma_sample_position
+        }
+        fields.extend([
+            (0, 1), // separate_uv_delta_q
+            (0, 1), // film_grain_params_present
+            (1, 1), // trailing_one_bit
+        ]);
+        av1_bits(&fields)
+    }
+
     /// Header bit-fields for `seq_profile = 1, seq_level_idx = 5` (a
     /// reduced-still-picture-header SH) must land in the right bit
-    /// positions of byte 1. byte1 = (1<<5) | 5 = 0x25.
+    /// positions of byte 1. byte1 = (1<<5) | 5 = 0x25. Profile 1 is
+    /// 4:4:4: no subsampling bit in byte 2.
     #[test]
     fn av1c_byte_1_packs_seq_profile_and_level() {
-        // Build a synthetic SH payload: seq_profile=1 (3 bits), still=0,
-        // reduced_still=1, seq_level_idx[0]=5 (5 bits). MSB-packed:
-        // 001 0 1 00101 = 00101 00101 padded with zeros.
-        // Bits: 0_0_1 (profile=1) | 0 (still) | 1 (reduced) | 00101 (level)
-        // = 0010_1001_01 + padding → 0x29, 0x40.
-        let sh_payload = [0b0010_1001u8, 0b0100_0000u8];
+        let sh_payload = av1_still_sequence_header(1, 5);
         let mut tu = Vec::new();
         tu.push(av1_obu_header(1, false, true));
         tu.extend_from_slice(&av1_uleb128(sh_payload.len() as u32));
@@ -3913,20 +3275,39 @@ mod tests {
         // byte 1: profile in bits 7..5, level in bits 4..0.
         assert_eq!(av1c[1] >> 5, 1, "seq_profile = 1");
         assert_eq!(av1c[1] & 0x1F, 5, "seq_level_idx_0 = 5");
+        assert_eq!(av1c[2], 0, "8-bit 4:4:4");
+        assert_eq!(&av1c[4..], sh_obu);
+    }
+
+    /// A sequence header cut short is not guessed at: the record states
+    /// an 8-bit 4:2:0 main-profile stream and carries the bytes as they
+    /// came.
+    #[test]
+    fn av1c_of_an_unreadable_sequence_header_keeps_the_bytes() {
+        let whole = av1_still_sequence_header(1, 5);
+        let mut obu = vec![av1_obu_header(1, false, true), 2];
+        obu.extend_from_slice(&whole[..2]);
+        let av1c = build_av1c_config_record(&obu);
+        assert_eq!(av1c[..4], [0x81, 0x00, 0x0C, 0x00]);
+        assert_eq!(&av1c[4..], &obu);
+        assert_eq!(
+            parse_av1_seq_header_fields(&whole[..2]),
+            Av1SeqHeaderFields::defaults()
+        );
     }
 
     /// `parse_av1_seq_header_fields` on a reduced-still-picture-header
     /// payload must recover `seq_profile` and `seq_level_idx_0`, with
-    /// `seq_tier_0 = 0` per the spec.
+    /// `seq_tier_0 = 0` per the spec, and the 4:2:2 layout of an 8-bit
+    /// profile 2 stream (§5.5.2).
     #[test]
     fn av1_seq_header_fields_reduced_still_picture_header() {
-        // profile=2, still=1, reduced=1, level=12.
-        // 010 1 1 01100 = 0101_1011_00 + padding → 0x5B, 0x00.
-        let payload = [0b0101_1011u8, 0b0000_0000u8];
-        let f = parse_av1_seq_header_fields(&payload);
+        let f = parse_av1_seq_header_fields(&av1_still_sequence_header(2, 12));
         assert_eq!(f.seq_profile, 2);
         assert_eq!(f.seq_level_idx_0, 12);
         assert_eq!(f.seq_tier_0, 0);
+        assert_eq!((f.high_bitdepth, f.twelve_bit, f.monochrome), (0, 0, 0));
+        assert_eq!((f.chroma_subsampling_x, f.chroma_subsampling_y), (1, 0));
     }
 
     /// Defaults must be 8-bit 4:2:0 main-profile when the payload is empty
@@ -4177,16 +3558,20 @@ mod tests {
 
     #[test]
     fn vvc_split_access_units_two_pictures_first_keeps_param_sets() {
-        // AU 0: VPS + SPS + PPS + IDR. AU 1: TRAIL slice (next picture).
-        // Without AUD/PH the splitter must open AU 1 at the next VCL when
-        // a VCL has already been emitted in the current pending unit.
+        // AU 0: VPS + SPS + PPS + IDR in two slices. AU 1: TRAIL slice
+        // (next picture). Without AUD/PH a picture opens at the slice
+        // that carries its picture header
+        // (`sh_picture_header_in_slice_header_flag`, the first bit of the
+        // slice header, H.266 §7.3.7); a further slice of the same
+        // picture stays with it.
         let mut au0 = Vec::new();
         au0.extend_from_slice(&vvc_annex_b_nal(VVC_NUT_VPS, 0x01));
         au0.extend_from_slice(&vvc_annex_b_nal(VVC_NUT_SPS, 0x02));
         au0.extend_from_slice(&vvc_annex_b_nal(VVC_NUT_PPS, 0x03));
+        au0.extend_from_slice(&vvc_annex_b_nal(VVC_NUT_IDR_W_RADL, 0x84));
         au0.extend_from_slice(&vvc_annex_b_nal(VVC_NUT_IDR_W_RADL, 0x04));
         let mut au1 = Vec::new();
-        au1.extend_from_slice(&vvc_annex_b_nal(VVC_NUT_TRAIL, 0x05));
+        au1.extend_from_slice(&vvc_annex_b_nal(VVC_NUT_TRAIL, 0x85));
 
         let mut buf = Vec::new();
         buf.extend_from_slice(&au0);

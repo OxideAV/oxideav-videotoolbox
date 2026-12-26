@@ -17,6 +17,8 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
+use oxideav_bitstream::nal::{NalCodec as Syntax, walk_length_prefixed};
+use oxideav_bitstream::{h264, hevc};
 use oxideav_core::{
     CodecId, CodecParameters, ColorRange, Error, Frame, Packet, PixelFormat, Result, TimeBase,
 };
@@ -865,43 +867,20 @@ unsafe fn extract_annex_b(
         return Err(vt_error("CMBlockBufferCopyDataBytes", status));
     }
 
-    // Convert AVCC → Annex-B: replace each 4-byte big-endian length
-    // with a 4-byte start code (00 00 00 01).
+    // Length-prefixed → Annex B: each NAL unit behind a 4-byte start
+    // code. The walk and the NAL unit types are `oxideav-bitstream`'s;
+    // a length that overruns the buffer ends it.
+    let syntax = if is_hevc { Syntax::Hevc } else { Syntax::H264 };
     let mut out = Vec::with_capacity(total_len + 256);
-    let mut pos = 0usize;
     let mut is_keyframe = false;
-
-    while pos + 4 <= avcc_data.len() {
-        let nal_len = u32::from_be_bytes([
-            avcc_data[pos],
-            avcc_data[pos + 1],
-            avcc_data[pos + 2],
-            avcc_data[pos + 3],
-        ]) as usize;
-        pos += 4;
-        if pos + nal_len > avcc_data.len() {
-            break;
-        }
-        let nal = &avcc_data[pos..pos + nal_len];
-        // Detect keyframe NAL types.
-        if !nal.is_empty() {
-            if is_hevc {
-                let nal_type = (nal[0] >> 1) & 0x3F;
-                // IDR_W_RADL=19, IDR_N_LP=20, CRA=21
-                if nal_type == 19 || nal_type == 20 || nal_type == 21 {
-                    is_keyframe = true;
-                }
-            } else {
-                let nal_type = nal[0] & 0x1F;
-                // IDR=5
-                if nal_type == 5 {
-                    is_keyframe = true;
-                }
-            }
-        }
+    for nal in walk_length_prefixed(&avcc_data, 4).nals {
+        // H.264 IDR; H.265 IDR_W_RADL, IDR_N_LP, CRA.
+        is_keyframe |= syntax.nal_unit_type(nal).is_some_and(|t| match syntax {
+            Syntax::H264 => t == h264::NAL_TYPE_IDR,
+            _ => hevc::is_irap(t),
+        });
         out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
         out.extend_from_slice(nal);
-        pos += nal_len;
     }
 
     // Prepend parameter sets on keyframes (VT doesn't include them in the
