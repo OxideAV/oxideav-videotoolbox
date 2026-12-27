@@ -280,6 +280,81 @@ without saying so, and that software is not always exact:
   stays within 3 of the reference. The bridge still offers both; use
   `--no-hwaccel` where exact pictures matter.
 
+### Surface frames: the `CVPixelBuffer` instead of a copy
+
+By default every decoder copies each picture out of VideoToolbox's
+`CVPixelBuffer` into a planar `VideoFrame`. A consumer that can use the
+buffer itself (a renderer binding it as a texture) asks for it when it
+builds the decoder:
+
+```rust,ignore
+use oxideav_core::{Frame, SurfaceKind};
+use oxideav_videotoolbox::{CV_PIXEL_BUFFER_SURFACE, PixelBufferSurface};
+
+// Same kind, for a consumer that does not link this crate:
+// SurfaceKind::new("cv-pixel-buffer")
+let params = stream_params.with_accepted_surfaces([CV_PIXEL_BUFFER_SURFACE]);
+let mut decoder = registry.first_decoder(&params)?;
+// ...
+match decoder.receive_frame()? {
+    Frame::Surface(s) => {
+        let cv_pixel_buffer = s.raw_handle();          // CVPixelBufferRef, borrowed
+        let info = PixelBufferSurface::from_frame(&s);  // format, planes, IOSurface, colour
+        let bytes = s.to_video_frame()?;                // or: the copy, on demand
+    }
+    Frame::Video(v) => { /* still possible: keep handling it */ }
+    _ => {}
+}
+```
+
+* **Opt-in only.** Without `CV_PIXEL_BUFFER_SURFACE` in
+  `CodecParameters::accepted_surfaces` nothing changes: the same
+  `Frame::Video` frames, the same session attributes. All decoders of
+  the crate take the request (H.264, HEVC, VVC, JPEG, ProRes, MPEG-2,
+  MPEG-4 Part 2, VP9, AV1).
+* **Same stream either way.** Order, timestamps, `output_params` and
+  `Frame::StreamParams` events are identical, and `to_video_frame()`
+  goes through the conversion the copying path uses, so it returns the
+  same bytes (`tests/surface_frames.rs` compares the two on this host's
+  VideoToolbox for H.264, HEVC 8-bit and 10-bit, VP9, AV1, JPEG and
+  ProRes, with the session required to be the hardware one where the
+  chip takes the stream; MPEG-2, MPEG-4 Part 2 and VVC share the code
+  but have no surface test).
+* **The handle** is the `CVPixelBufferRef`, borrowed from the frame:
+  valid while the frame or a clone lives; `CFRetain` it to keep it
+  longer. The surface holds one reference and gives it back exactly once
+  when its last clone is dropped; it may outlive the decoder.
+* **For binding it:** `PixelBufferSurface` answers
+  `pixel_format_type()` (the `kCVPixelFormatType_*` code: `'420v'` /
+  `'420f'` for 8-bit 4:2:0, `'x420'` / `'xf20'` for 10-bit, …),
+  `width()` / `height()`, `plane_count()` / `plane(i)` (width, height,
+  bytes per row), `io_surface()` (the `IOSurfaceRef`), `pixel_format()`
+  (the label of the read-back) and `color_signal()`. The buffer is in
+  VideoToolbox's layout — bi-planar, 10-bit samples in the high bits —
+  not the read-back's planar one. Sessions that hand out buffers are
+  created with `kCVPixelBufferMetalCompatibilityKey`; the crate does no
+  Metal work itself.
+* **A held surface pins a decoder buffer** (`pinned_bytes()`: 12.4 MB
+  for 4K 8-bit, 24.9 MB for 4K 10-bit, plus row padding). The session
+  allocates a new buffer for every one it cannot recycle, so hold few
+  and release them in step with presentation.
+
+What the copy costs, from `cargo bench --bench surface_decode` on an
+Apple-silicon Mac (streams made on the spot, hardware decode, per
+picture, processor time of the whole process):
+
+| stream | picture | copy (default) | surface | `to_video_frame()` alone |
+|---|---|---|---|---|
+| HEVC 8-bit 1920×1080 | 3.1 MB | 0.18 ms | 0.12 ms | 0.07 ms |
+| H.264 8-bit 3840×2160 | 12.4 MB | 0.43 ms | 0.20 ms | 0.30 ms |
+| HEVC 8-bit 3840×2160 | 12.4 MB | 0.31 ms | 0.08 ms | 0.22 ms |
+| HEVC 10-bit 3840×2160 | 24.9 MB | 0.78 ms | 0.19 ms | 0.55 ms |
+
+Wall-clock time per picture moves less (2.86 → 2.40 ms for 4K 10-bit),
+because the default path copies on VideoToolbox's callback thread while
+the chip is already decoding. The default path itself measures the same
+before and after surfaces were added.
+
 ### Output description and mid-stream shape changes
 
 Every decoder implements the core output-description contract:

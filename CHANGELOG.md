@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Surface frames** — a decoder built from parameters that list
+  `CV_PIXEL_BUFFER_SURFACE` (`SurfaceKind` `"cv-pixel-buffer"`) in
+  `CodecParameters::accepted_surfaces` returns each picture as a
+  `Frame::Surface` holding the `CVPixelBuffer` VideoToolbox decoded
+  into (one retained reference, released once) instead of copying it.
+  Requires the `oxideav-core` release that introduces `Frame::Surface`.
+  - Every decoder takes the request: H.264, HEVC, VVC, JPEG, ProRes,
+    MPEG-2, MPEG-4 Part 2, VP9, AV1. Without it nothing changes.
+  - Order, timestamps, `output_params` and `Frame::StreamParams` events
+    are the same as on the copying path, and
+    `SurfaceFrame::to_video_frame()` returns the same bytes — checked on
+    this host's VideoToolbox for H.264, HEVC 8-bit and 10-bit, VP9, AV1,
+    JPEG and ProRes (`tests/surface_frames.rs`).
+  - `PixelBufferSurface` (via `PixelBufferSurface::from_frame`) exposes
+    what a renderer needs to bind the buffer: `as_ptr()`
+    (`CVPixelBufferRef`), `io_surface()`, `pixel_format_type()`,
+    `width()` / `height()`, `plane_count()` / `plane(i)` (`PlaneLayout`),
+    `pixel_format()`, `color_signal()`. Sessions that hand out buffers
+    are created with `kCVPixelBufferMetalCompatibilityKey`.
+- `benches/surface_decode.rs` — copy vs surface vs read-back cost per
+  decoded picture at 1080p and 4K, 8-bit and 10-bit (4K 10-bit HEVC:
+  0.78 ms of processor time per picture copied, 0.19 ms as a surface;
+  one `to_video_frame()` 0.55 ms). The copying path costs the same as
+  before.
+
 ## [0.0.11](https://github.com/OxideAV/oxideav-videotoolbox/compare/v0.0.10...v0.0.11) - 2026-12-26
 
 ### Other

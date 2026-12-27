@@ -32,6 +32,13 @@ oxideav-bitstream = { version = "0.0.7", optional = true }
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 dlsym = "0.2.1"
 
+# Copy vs surface vs read-back cost per decoded picture on this host's
+# VideoToolbox (no harness, no dependencies; prints a table). Run with:
+#     cargo bench -p oxideav-videotoolbox --bench surface_decode
+[[bench]]
+name = "surface_decode"
+harness = false
+
 [features]
 default = ["registry"]
 

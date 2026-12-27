@@ -522,6 +522,14 @@ pub fn deliver_as(
     resample_from_444(&frame, native, target)
 }
 
+/// `true` when [`deliver_as`] has a conversion from `native` to
+/// `target` (it depends on the two labels only).
+pub fn can_deliver_as(native: PixelFormat, target: PixelFormat) -> bool {
+    use PixelFormat as P;
+    same_layout(native, target)
+        || (matches!(native, P::Yuv444P | P::YuvJ444P) && matches!(target, P::Yuv411P | P::Yuv440P))
+}
+
 /// `true` when `frame`'s image planes have exactly the tight geometry
 /// `label` prescribes for a `width × height` picture.
 pub fn geometry_matches(frame: &VideoFrame, label: PixelFormat, width: u32, height: u32) -> bool {

@@ -462,6 +462,15 @@ pub type FnCVPixelBufferGetHeightOfPlane =
 
 pub type FnCVPixelBufferGetWidth = unsafe extern "C" fn(pixel_buffer: CVPixelBufferRef) -> usize;
 
+/// `CVPixelBufferGetWidthOfPlane` (`CoreVideo/CVPixelBuffer.h`).
+pub type FnCVPixelBufferGetWidthOfPlane =
+    unsafe extern "C" fn(pixel_buffer: CVPixelBufferRef, plane_index: usize) -> usize;
+
+/// `CVPixelBufferGetIOSurface` (`CoreVideo/CVPixelBufferIOSurface.h`):
+/// the `IOSurfaceRef` backing the buffer, or null. Not retained.
+pub type FnCVPixelBufferGetIOSurface =
+    unsafe extern "C" fn(pixel_buffer: CVPixelBufferRef) -> *mut c_void;
+
 pub type FnCVPixelBufferGetHeight = unsafe extern "C" fn(pixel_buffer: CVPixelBufferRef) -> usize;
 
 pub type FnCVPixelBufferGetPixelFormatType =
@@ -596,6 +605,13 @@ pub struct Vtable {
     pub cv_pb_is_planar: FnCVPixelBufferIsPlanar,
     pub cv_pb_get_base: FnCVPixelBufferGetBaseAddress,
     pub cv_pb_get_bpr: FnCVPixelBufferGetBytesPerRow,
+    pub cv_pb_get_width_of_plane: FnCVPixelBufferGetWidthOfPlane,
+    /// `CVPixelBufferGetIOSurface`, where CoreVideo exports it.
+    pub cv_pb_get_io_surface: Option<FnCVPixelBufferGetIOSurface>,
+    /// `kCVPixelBufferMetalCompatibilityKey` (macOS 10.11+ / iOS 8+):
+    /// the framework's own `CFStringRef` constant, `None` where
+    /// CoreVideo does not export it. Never release this.
+    pub cv_metal_compatibility_key: Option<CFTypeRef>,
     // CF
     pub cf_dict_create: FnCFDictionaryCreate,
     pub cf_number_create: FnCFNumberCreate,
@@ -950,6 +966,27 @@ fn load_vtable() -> Result<Vtable, String> {
             let p = sym!(cf, "kCFBooleanFalse", *const CFTypeRef);
             // SAFETY: as for `kCFBooleanTrue`.
             unsafe { *p }
+        },
+        cv_pb_get_width_of_plane: sym!(
+            cv,
+            "CVPixelBufferGetWidthOfPlane",
+            FnCVPixelBufferGetWidthOfPlane
+        ),
+        // SAFETY: the header signature of the named symbol
+        // (`CVPixelBufferIOSurface.h`); `cv` is kept alive in `_cv`.
+        cv_pb_get_io_surface: unsafe {
+            optional_symbol::<FnCVPixelBufferGetIOSurface>(&cv, "CVPixelBufferGetIOSurface")
+        },
+        cv_metal_compatibility_key: {
+            // SAFETY: `kCVPixelBufferMetalCompatibilityKey` is CoreVideo's
+            // exported `CFStringRef` constant variable (`CVPixelBuffer.h`);
+            // when the symbol resolves it is a valid pointer to it.
+            unsafe {
+                optional_symbol::<*const CFTypeRef>(&cv, "kCVPixelBufferMetalCompatibilityKey")
+                    .filter(|p| !p.is_null())
+                    .map(|p| *p)
+                    .filter(|key| !key.is_null())
+            }
         },
         cv_pixel_format_type_key: {
             let p = sym!(cv, "kCVPixelBufferPixelFormatTypeKey", *const CFTypeRef);
@@ -1436,6 +1473,46 @@ pub unsafe fn cf_dict1(vt: &Vtable, key: CFTypeRef, value: CFTypeRef) -> CFDicti
             keys.as_ptr(),
             vals.as_ptr(),
             1,
+            vt.cf_type_dict_key_callbacks,
+            vt.cf_type_dict_value_callbacks,
+        )
+    }
+}
+
+/// Destination image-buffer attributes of a decompression session: the
+/// requested `kCVPixelFormatType_*` (`pixel_format`, a `CFNumber`), and
+/// — for a session whose buffers are handed out to the consumer
+/// (`shareable`) — `kCVPixelBufferMetalCompatibilityKey = true`, so the
+/// buffers the decoder allocates can be bound by a renderer as they
+/// are. Without `shareable` this is exactly the one-entry dictionary
+/// the decoders always passed.
+///
+/// # Safety
+/// `pixel_format` must be a valid `CFNumber`. Caller must `cf_release`
+/// the returned dictionary when done.
+pub unsafe fn decode_destination_attributes(
+    vt: &Vtable,
+    pixel_format: CFTypeRef,
+    shareable: bool,
+) -> CFDictionaryRef {
+    let metal = vt.cv_metal_compatibility_key.filter(|_| shareable);
+    let Some(metal_key) = metal else {
+        return unsafe { cf_dict1(vt, vt.cv_pixel_format_type_key, pixel_format) };
+    };
+    let keys: [*const c_void; 2] = [
+        vt.cv_pixel_format_type_key as *const c_void,
+        metal_key as *const c_void,
+    ];
+    let vals: [*const c_void; 2] = [
+        pixel_format as *const c_void,
+        vt.cf_boolean_true as *const c_void,
+    ];
+    unsafe {
+        (vt.cf_dict_create)(
+            std::ptr::null_mut(),
+            keys.as_ptr(),
+            vals.as_ptr(),
+            2,
             vt.cf_type_dict_key_callbacks,
             vt.cf_type_dict_value_callbacks,
         )

@@ -143,9 +143,15 @@ mod nalfront;
 #[cfg(feature = "registry")]
 mod shape;
 
+#[cfg(feature = "registry")]
+pub mod surface;
+
 #[doc(hidden)] // CVPixelBuffer ⇄ VideoFrame plumbing shared by the decoders
 #[cfg(feature = "registry")]
 pub mod pixbuf;
+
+#[cfg(feature = "registry")]
+pub use surface::{CV_PIXEL_BUFFER_SURFACE, PixelBufferSurface, PlaneLayout};
 
 /// Whether this system reports hardware decode support for the
 /// `CMVideoCodecType` four-character code `codec_type` (for example

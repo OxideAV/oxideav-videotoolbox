@@ -50,9 +50,9 @@ use crate::encoder::{
 use crate::nalfront::{annex_b_nals, layout_label};
 use crate::pixbuf;
 use crate::shape::{Shape, ShapeTracker};
+use crate::surface::{self, Arrived, CV_PIXEL_BUFFER_SURFACE, Picture};
 use crate::sys::{
-    self, CMSampleTimingInfo, CMTime, K_CV_PIXEL_BUFFER_LOCK_FLAGS_READ_ONLY, K_OS_STATUS_NO_ERROR,
-    cf_number_i32, cf_string,
+    self, CMSampleTimingInfo, CMTime, K_OS_STATUS_NO_ERROR, cf_number_i32, cf_string,
 };
 
 // ─────────────────────────── libc shim ────────────────────────────────────────
@@ -77,19 +77,23 @@ struct DecCallbackState {
     /// Decoded frames with the label of the layout VideoToolbox handed
     /// back and the buffer's `(width, height)` (see
     /// `pixbuf::pixel_buffer_to_frame`).
-    frames: VecDeque<(VideoFrame, PixelFormat, (u32, u32))>,
+    frames: VecDeque<(Arrived, PixelFormat, (u32, u32))>,
     /// Typed at the point of failure.
     error: Option<Error>,
     /// Status saying the session is gone (see `sys::is_session_lost`).
     lost: Option<i32>,
+    /// Keep each picture's buffer instead of copying it out (the
+    /// consumer asked for `CV_PIXEL_BUFFER_SURFACE` frames).
+    surfaces: bool,
 }
 
 impl DecCallbackState {
-    fn new() -> Arc<Mutex<Self>> {
+    fn new(surfaces: bool) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
             frames: VecDeque::new(),
             error: None,
             lost: None,
+            surfaces,
         }))
     }
 }
@@ -130,30 +134,12 @@ unsafe extern "C" fn dec_callback(
         }
     };
 
-    let ret = unsafe { (vt.cv_pb_lock)(image_buffer, K_CV_PIXEL_BUFFER_LOCK_FLAGS_READ_ONLY) };
-    if ret != 0 {
-        guard.error = Some(vt_decode_error("CVPixelBufferLockBaseAddress", ret));
-        return;
-    }
-
-    let frame = unsafe { pixbuf::pixel_buffer_to_frame(vt, image_buffer) };
-
-    unsafe { (vt.cv_pb_unlock)(image_buffer, K_CV_PIXEL_BUFFER_LOCK_FLAGS_READ_ONLY) };
-
-    match frame {
-        Ok((mut f, label, dims)) => {
-            // Recover the presentation timestamp VT hands back for this
-            // frame. `submit_frame` wraps `packet.pts` (or a sequential
-            // decode-order counter when the packet carried none) in a
-            // timescale-1 000 000 CMTime, and VT returns that same time
-            // here in presentation order, so `value` is the caller's own
-            // PTS number.
-            f.pts = presentation_time_stamp
-                .is_valid()
-                .then_some(presentation_time_stamp.value);
-            guard.frames.push_back((f, label, dims));
-        }
-        Err(e) => guard.error = Some(Error::unsupported(e)),
+    // The picture's timestamp is the one of the unit it was submitted
+    // with, which `pull_frames_as` stamps on it.
+    let _ = presentation_time_stamp;
+    match unsafe { surface::take(vt, image_buffer, guard.surfaces) } {
+        Ok(arrived) => guard.frames.push_back(arrived),
+        Err(e) => guard.error = Some(e),
     }
 }
 
@@ -1005,10 +991,10 @@ pub struct BlobDecoder {
     session: sys::VTDecompressionSessionRef,
     fmt_desc: sys::CMVideoFormatDescriptionRef,
     state: Arc<Mutex<DecCallbackState>>,
-    output_queue: VecDeque<(VideoFrame, Shape)>,
+    output_queue: VecDeque<(Picture, Shape)>,
     /// The last reference picture of an MPEG-2 stream: it is shown after the B-pictures that follow it in decode order,
     /// that is when the next reference picture arrives.
-    held: Option<(VideoFrame, Shape)>,
+    held: Option<(Picture, Shape)>,
     /// An MPEG-2 field picture whose frame may not be complete yet, with
     /// its unit and timestamp.
     first_field: Option<(Mpeg2Picture, Vec<u8>, Option<i64>)>,
@@ -1019,6 +1005,9 @@ pub struct BlobDecoder {
     flushed: bool,
     /// Hardware-acceleration policy from `options["hardware"]`.
     hw_mode: Option<HardwareMode>,
+    /// The consumer listed `CV_PIXEL_BUFFER_SURFACE`: pictures leave as
+    /// the buffers VideoToolbox decoded them into.
+    surfaces: bool,
     /// Stream-level output description and its change generation.
     shape: ShapeTracker,
 }
@@ -1084,6 +1073,7 @@ impl BlobDecoder {
             target,
             ColorSignal::unspecified(),
         );
+        let surfaces = params.accepts_surface(CV_PIXEL_BUFFER_SURFACE);
         let mut decoder = BlobDecoder {
             codec_id: CodecId::new(codec_id),
             codec_type,
@@ -1099,7 +1089,7 @@ impl BlobDecoder {
             jpeg_seen: false,
             session: std::ptr::null_mut(),
             fmt_desc: std::ptr::null_mut(),
-            state: DecCallbackState::new(),
+            state: DecCallbackState::new(surfaces),
             output_queue: VecDeque::new(),
             held: None,
             first_field: None,
@@ -1107,6 +1097,7 @@ impl BlobDecoder {
             pts_counter: 0,
             flushed: false,
             hw_mode: params.options.get("hardware").and_then(parse_hardware_mode),
+            surfaces,
             shape,
         };
         // With the headers at hand the system can refuse the stream now,
@@ -1150,11 +1141,7 @@ impl BlobDecoder {
             .unwrap_or((pixbuf::FOURCC_420V, PixelFormat::Yuv420P));
         let pixel_fmt_num = unsafe { cf_number_i32(vt, fourcc as i32) };
         let dest_attrs = unsafe {
-            sys::cf_dict1(
-                vt,
-                vt.cv_pixel_format_type_key,
-                pixel_fmt_num as sys::CFTypeRef,
-            )
+            sys::decode_destination_attributes(vt, pixel_fmt_num as sys::CFTypeRef, self.surfaces)
         };
 
         let state_raw = Arc::as_ptr(&self.state) as *mut c_void;
@@ -1522,10 +1509,10 @@ impl BlobDecoder {
         };
         while let Some((f, native, (width, height))) = g.frames.pop_front() {
             let target = self.target.unwrap_or(native);
-            match pixbuf::deliver_as(f, native, target) {
+            match Picture::deliver(f, native, target, self.color) {
                 Some(mut frame) => {
                     // Not the filler stamp of a unit without one.
-                    frame.pts = pts;
+                    frame.set_pts(pts);
                     let shape = Shape {
                         width,
                         height,
@@ -1738,7 +1725,7 @@ impl Decoder for BlobDecoder {
                 return Ok(Frame::StreamParams(Box::new(p)));
             }
             if let Some((f, _)) = self.output_queue.pop_front() {
-                return Ok(Frame::Video(f));
+                return Ok(f.into_frame());
             }
         }
         if let Some(e) = self.take_error() {

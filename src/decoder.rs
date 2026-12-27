@@ -88,7 +88,7 @@ use oxideav_bitstream::nal::{ParameterSetKind, ParameterSetStore};
 use oxideav_bitstream::{BitstreamError, h264};
 use oxideav_core::{
     CodecId, CodecParameters, ColorRange, ColorSignal, Decoder, Error, Frame, Packet, PixelFormat,
-    Result, VideoFrame,
+    Result,
 };
 
 use crate::blob;
@@ -99,9 +99,8 @@ use crate::encoder::{
 use crate::nalfront::{CodedField, Front, Units, build_vvcc, sps_facts};
 use crate::pixbuf;
 use crate::shape::{Shape, ShapeTracker};
-use crate::sys::{
-    self, CMSampleTimingInfo, CMTime, K_CV_PIXEL_BUFFER_LOCK_FLAGS_READ_ONLY, K_OS_STATUS_NO_ERROR,
-};
+use crate::surface::{self, Arrived, CV_PIXEL_BUFFER_SURFACE, Picture};
+use crate::sys::{self, CMSampleTimingInfo, CMTime, K_OS_STATUS_NO_ERROR};
 
 pub use crate::nalfront::NalCodec;
 
@@ -112,10 +111,11 @@ pub use crate::nalfront::{
 
 // ─────────────────────────── Callback state ───────────────────────────────────
 
-/// A decoded picture as the output callback files it: the frame, the
-/// label VideoToolbox delivered it in, the buffer's `(width, height)`
-/// and the sequence stamp it was submitted with.
-type Delivered = (VideoFrame, PixelFormat, (u32, u32), Option<i64>);
+/// A decoded picture as the output callback files it: the picture (a
+/// copy, or the buffer itself for a consumer that asked for surfaces),
+/// the label VideoToolbox delivered it in, the buffer's
+/// `(width, height)` and the sequence stamp it was submitted with.
+type Delivered = (Arrived, PixelFormat, (u32, u32), Option<i64>);
 
 struct CallbackState {
     /// Decoded pictures with the label VideoToolbox delivered them in,
@@ -127,14 +127,18 @@ struct CallbackState {
     error: Option<Error>,
     /// Status saying the session is gone (see `sys::is_session_lost`).
     lost: Option<i32>,
+    /// Keep each picture's buffer instead of copying it out (the
+    /// consumer asked for `CV_PIXEL_BUFFER_SURFACE` frames).
+    surfaces: bool,
 }
 
 impl CallbackState {
-    fn new() -> Arc<Mutex<Self>> {
+    fn new(surfaces: bool) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
             frames: VecDeque::new(),
             error: None,
             lost: None,
+            surfaces,
         }))
     }
 }
@@ -180,15 +184,7 @@ unsafe extern "C" fn decomp_callback(
         }
     };
 
-    let ret = unsafe { (vt.cv_pb_lock)(image_buffer, K_CV_PIXEL_BUFFER_LOCK_FLAGS_READ_ONLY) };
-    if ret != 0 {
-        guard.error = Some(vt_decode_error("CVPixelBufferLockBaseAddress", ret));
-        return;
-    }
-    let frame = unsafe { pixbuf::pixel_buffer_to_frame(vt, image_buffer) };
-    unsafe { (vt.cv_pb_unlock)(image_buffer, K_CV_PIXEL_BUFFER_LOCK_FLAGS_READ_ONLY) };
-
-    match frame {
+    match unsafe { surface::take(vt, image_buffer, guard.surfaces) } {
         Ok((f, label, dims)) => {
             // The CMTime handed back is the sequence stamp the sample was
             // submitted with.
@@ -197,9 +193,7 @@ unsafe extern "C" fn decomp_callback(
                 .then_some(presentation_time_stamp.value);
             guard.frames.push_back((f, label, dims, seq));
         }
-        // A picture in a layout the bridge cannot hand on: this decoder
-        // cannot serve the stream.
-        Err(e) => guard.error = Some(Error::unsupported(e)),
+        Err(e) => guard.error = Some(e),
     }
 }
 
@@ -218,17 +212,15 @@ fn create_vt_session(
     request: u32,
     state: &Arc<Mutex<CallbackState>>,
     hw_mode: Option<HardwareMode>,
+    surfaces: bool,
 ) -> Result<sys::VTDecompressionSessionRef> {
     let pixel_fmt_num = unsafe { sys::cf_number_i32(vt, request as i32) };
     // Keyed by the framework's own `kCVPixelBufferPixelFormatTypeKey`
     // constant (a CFString built from the symbol's *name* never matches
-    // and the request is silently ignored).
+    // and the request is silently ignored). Buffers that are handed out
+    // are also asked to be bindable by a renderer.
     let dest_attrs = unsafe {
-        sys::cf_dict1(
-            vt,
-            vt.cv_pixel_format_type_key,
-            pixel_fmt_num as sys::CFTypeRef,
-        )
+        sys::decode_destination_attributes(vt, pixel_fmt_num as sys::CFTypeRef, surfaces)
     };
 
     let state_raw = Arc::as_ptr(state) as *mut c_void;
@@ -404,7 +396,7 @@ struct Held {
     period: u64,
     poc: i64,
     seq: i64,
-    frame: VideoFrame,
+    frame: Picture,
     shape: Shape,
 }
 
@@ -538,8 +530,11 @@ pub struct NalVtDecoder {
     latest_dts: Option<i64>,
     dts_timeline: bool,
     next_seq: i64,
-    output_queue: VecDeque<(VideoFrame, Shape)>,
+    output_queue: VecDeque<(Picture, Shape)>,
     flushed: bool,
+    /// The consumer listed `CV_PIXEL_BUFFER_SURFACE`: pictures leave as
+    /// the buffers VideoToolbox decoded them into.
+    surfaces: bool,
     /// Hardware-acceleration policy from `options["hardware"]`.
     hw_mode: Option<HardwareMode>,
     /// `options["interlaced"]`.
@@ -567,12 +562,13 @@ impl NalVtDecoder {
                 codec.id()
             )));
         }
+        let surfaces = params.accepts_surface(CV_PIXEL_BUFFER_SURFACE);
         let mut dec = NalVtDecoder {
             codec,
             codec_id: params.codec_id.clone(),
             session: std::ptr::null_mut(),
             fmt_desc: std::ptr::null_mut(),
-            state: CallbackState::new(),
+            state: CallbackState::new(surfaces),
             params: ParameterSetStore::new(codec.syntax()),
             params_version: 0,
             session_version: 0,
@@ -598,6 +594,7 @@ impl NalVtDecoder {
             next_seq: 0,
             output_queue: VecDeque::new(),
             flushed: false,
+            surfaces,
             hw_mode: params.options.get("hardware").and_then(parse_hardware_mode),
             interlaced: params
                 .options
@@ -889,7 +886,14 @@ impl NalVtDecoder {
         } else {
             self.hw_mode
         };
-        let session = match create_vt_session(vt, fmt_desc, request, &self.state, hw_mode) {
+        let session = match create_vt_session(
+            vt,
+            fmt_desc,
+            request,
+            &self.state,
+            hw_mode,
+            self.surfaces,
+        ) {
             Ok(s) => s,
             Err(e) => {
                 unsafe { (vt.cf_release)(fmt_desc) };
@@ -1021,7 +1025,7 @@ impl NalVtDecoder {
         }
         for (f, native, (width, height), seq) in arrived {
             let target = self.target.unwrap_or(native);
-            let Some(mut frame) = pixbuf::deliver_as(f, native, target) else {
+            let Some(mut frame) = Picture::deliver(f, native, target, self.color) else {
                 if let Ok(mut g) = self.state.lock() {
                     g.error = Some(Error::unsupported(format!(
                         "VideoToolbox delivered {native:?} frames but the stream is labelled {target:?}"
@@ -1041,7 +1045,7 @@ impl NalVtDecoder {
                 poc: None,
                 pts: None,
             });
-            frame.pts = meta.pts;
+            frame.set_pts(meta.pts);
             match meta.poc {
                 Some(poc) => {
                     let at = self
@@ -1088,7 +1092,7 @@ impl NalVtDecoder {
             while self
                 .held
                 .first()
-                .and_then(|h| h.frame.pts)
+                .and_then(|h| h.frame.pts())
                 .is_some_and(|pts| pts <= dts)
             {
                 self.release(1);
@@ -1237,7 +1241,7 @@ impl Decoder for NalVtDecoder {
                 return Ok(Frame::StreamParams(Box::new(p)));
             }
             if let Some((f, _)) = self.output_queue.pop_front() {
-                return Ok(Frame::Video(f));
+                return Ok(f.into_frame());
             }
         }
         if let Some(e) = self.take_error() {
