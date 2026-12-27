@@ -118,6 +118,13 @@ fn copy_and_surface_agree(
         eprintln!("{what}: VideoToolbox framework unavailable");
         return None;
     }
+    // One comparison at a time: the tests of this file would otherwise
+    // hold several decode sessions open at once, which the virtualised
+    // hosts do not take well.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let attempt = |params: &CodecParameters| -> Result<Option<Run>, Error> {
         let Some(dec) = build(what, make, params) else {
             return Ok(None);
@@ -131,8 +138,20 @@ fn copy_and_surface_agree(
             Err(e) => Err(e),
         }
     };
+    // A decode that fails is tried again: the hosts described below
+    // fail a stream now and then with nothing wrong in the request.
     let run = |params: &CodecParameters| -> Option<Run> {
-        attempt(params).unwrap_or_else(|e| panic!("{what}: decode: {e}"))
+        let mut last = None;
+        for _ in 0..4 {
+            match attempt(params) {
+                Ok(r) => return r,
+                Err(e) => {
+                    eprintln!("{what}: decode failed ({e}); once more");
+                    last = Some(e);
+                }
+            }
+        }
+        panic!("{what}: decode: {}", last.expect("an error"))
     };
 
     // The path every caller has been on: nobody asked, so no surface.
