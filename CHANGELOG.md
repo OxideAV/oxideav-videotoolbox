@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.13](https://github.com/OxideAV/oxideav-videotoolbox/compare/v0.0.12...v0.0.13) - 2026-12-27
+
+### Other
+
+- surface test: one comparison at a time; a failed decode is tried again
+- surface test: compare only where the host's decoder repeats itself
+- Require oxideav-core 0.3
+
 ## [0.0.12](https://github.com/OxideAV/oxideav-videotoolbox/compare/v0.0.11...v0.0.12) - 2026-12-27
 
 ### Other
