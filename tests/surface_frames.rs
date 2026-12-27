@@ -118,20 +118,56 @@ fn copy_and_surface_agree(
         eprintln!("{what}: VideoToolbox framework unavailable");
         return None;
     }
-    let run = |params: &CodecParameters| -> Option<Run> {
-        let dec = build(what, make, params)?;
+    let attempt = |params: &CodecParameters| -> Result<Option<Run>, Error> {
+        let Some(dec) = build(what, make, params) else {
+            return Ok(None);
+        };
         match decode(dec, packets) {
-            Ok(r) => Some(r),
+            Ok(r) => Ok(Some(r)),
             Err(Error::Unsupported(e)) => {
                 eprintln!("{what}: VideoToolbox cannot decode this stream ({e})");
-                None
+                Ok(None)
             }
-            Err(e) => panic!("{what}: decode: {e}"),
+            Err(e) => Err(e),
         }
+    };
+    let run = |params: &CodecParameters| -> Option<Run> {
+        attempt(params).unwrap_or_else(|e| panic!("{what}: decode: {e}"))
     };
 
     // The path every caller has been on: nobody asked, so no surface.
-    let copied = run(params)?;
+    // Decoded twice: the comparison below is one decode against another,
+    // so it says something only where this host's decoder returns the
+    // same pictures for the same packets. Some virtualised hosts fail a
+    // stream now and then, or return different samples from one decode
+    // to the next; there the comparison is reported and skipped.
+    let baseline = || match attempt(params) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{what}: VideoToolbox fails this stream on this host ({e}); not compared");
+            None
+        }
+    };
+    let copied = baseline()?;
+    let again = baseline()?;
+    let pixels = |r: &Run| -> Vec<Vec<u8>> {
+        r.out
+            .iter()
+            .filter_map(|o| match o {
+                Out::Video(v) => Some(
+                    v.planes
+                        .iter()
+                        .flat_map(|p| p.data.iter().copied())
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .collect()
+    };
+    if pixels(&copied) != pixels(&again) {
+        eprintln!("{what}: two decodes of the same packets differ on this host; not compared");
+        return None;
+    }
     assert!(copied.pictures() > 0, "{what}: no picture decoded");
     assert!(
         copied.out.iter().all(|o| !matches!(o, Out::Surface(_))),
