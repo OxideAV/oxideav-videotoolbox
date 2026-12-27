@@ -16,7 +16,7 @@ categories = ["multimedia::encoding", "multimedia::video", "hardware-support"]
 # `oxideav-core` is gated behind the default-on `registry` feature so
 # tooling consumers can depend on `oxideav-videotoolbox` with
 # `default-features = false` and avoid the framework dependency tree.
-oxideav-core = { version = "0.1", optional = true }
+oxideav-core = { version = "0.3", optional = true }
 # The stream syntax the decoders need: framing, configuration records,
 # parameter sets (and the bounded store that keeps them), slice and
 # picture headers, order counts, access unit boundaries, MPEG-2 /
