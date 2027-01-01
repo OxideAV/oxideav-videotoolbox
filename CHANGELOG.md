@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.14](https://github.com/OxideAV/oxideav-videotoolbox/compare/v0.0.13...v0.0.14) - 2027-01-01
+
+### Other
+
+- accept bitstream 0.0.8 while retaining 0.0.7 support
+
 ## [0.0.13](https://github.com/OxideAV/oxideav-videotoolbox/compare/v0.0.12...v0.0.13) - 2026-12-27
 
 ### Other
